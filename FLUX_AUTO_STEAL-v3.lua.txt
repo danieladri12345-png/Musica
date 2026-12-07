@@ -1,0 +1,866 @@
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local HS = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+
+local LP = Players.LocalPlayer
+
+-- ============================================================
+-- VARIABLES PRINCIPALES
+-- ============================================================
+local Steal = {
+    AutoStealEnabled = false,
+    StealRadius = 61,
+    StealDuration = 1.3,
+    StealDelay = 0.25,
+    Data = {}
+}
+
+local isStealing = false
+local autoGrabSetDelayRadius = 9
+local autoGrabStopTime = 0.96
+local autoGrabStopEnabled = true
+
+local Conns = { autoSteal = nil }
+
+local progressFill = nil
+local progressKnob = nil
+local progressPct = nil
+local progressRadLbl = nil
+local statusLbl = nil
+
+-- MODO V1 = pausa en 70% | MODO V2 = pausa en 90%
+local currentMode = "V2"
+local V1_STOP_PERCENT = 70
+local V2_STOP_PERCENT = 90
+
+-- PALETA DE COLORES FLUX
+local COLORS = {
+    Bg = Color3.fromRGB(11, 8, 20),
+    BgSecondary = Color3.fromRGB(22, 15, 38),
+    Accent = Color3.fromRGB(170, 75, 245),
+    AccentBright = Color3.fromRGB(215, 160, 255),
+    AccentDark = Color3.fromRGB(85, 35, 130),
+    TextMain = Color3.fromRGB(248, 240, 255),
+    TextMuted = Color3.fromRGB(165, 140, 205),
+    Off = Color3.fromRGB(28, 20, 44),
+    On = Color3.fromRGB(155, 65, 235),
+    Success = Color3.fromRGB(130, 255, 185)
+}
+
+local function tween(obj, info, props)
+    local t = TS:Create(obj, info, props)
+    t:Play()
+    return t
+end
+
+local function updateProgressVisuals(ratio, statusText)
+    ratio = math.clamp(ratio or 0, 0, 1)
+    if progressFill then
+        progressFill.Size = UDim2.new(ratio, 0, 1, 0)
+    end
+    if progressKnob then
+        progressKnob.Position = UDim2.new(ratio, 0, 0.5, 0)
+    end
+    if progressPct then
+        progressPct.Text = math.floor(ratio * 100) .. "%"
+    end
+    if statusLbl and statusText then
+        statusLbl.Text = statusText
+    end
+end
+
+-- ============================================================
+-- FUNCIONES UTILITY
+-- ============================================================
+local function isMyPlotByName(plotName)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    local plot = plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yb = sign:FindFirstChild("YourBase")
+        if yb and yb:IsA("BillboardGui") then
+            return yb.Enabled == true
+        end
+    end
+    return false
+end
+
+local function findNearestPrompt()
+    local char = LP.Character
+    if not char then return nil, nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil, nil end
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return nil, nil end
+
+    local nearestPrompt, nearestDist, nearestName = nil, math.huge, nil
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if isMyPlotByName(plot.Name) then continue end
+        local pods = plot:FindFirstChild("AnimalPodiums")
+        if not pods then continue end
+        for _, pod in ipairs(pods:GetChildren()) do
+            pcall(function()
+                local base = pod:FindFirstChild("Base")
+                local spawn = base and base:FindFirstChild("Spawn")
+                if spawn then
+                    local dist = (spawn.Position - root.Position).Magnitude
+                    if dist < nearestDist and dist <= Steal.StealRadius then
+                        local att = spawn:FindFirstChild("PromptAttachment")
+                        if att then
+                            for _, child in ipairs(att:GetChildren()) do
+                                if child:IsA("ProximityPrompt") and child.ActionText and child.ActionText:find("Steal") then
+                                    nearestPrompt = child
+                                    nearestDist = dist
+                                    nearestName = pod.Name
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    return nearestPrompt, nearestName
+end
+
+-- ============================================================
+-- EXECUTE STEAL
+-- ============================================================
+local function executeSteal(prompt, podName)
+    if isStealing then return end
+
+    if not Steal.Data[prompt] then
+        Steal.Data[prompt] = { hold = {}, trigger = {}, ready = true }
+        pcall(function()
+            if getconnections then
+                for _, c in ipairs(getconnections(prompt.PromptButtonHoldBegan)) do
+                    if c.Function then table.insert(Steal.Data[prompt].hold, c.Function) end
+                end
+                for _, c in ipairs(getconnections(prompt.Triggered)) do
+                    if c.Function then table.insert(Steal.Data[prompt].trigger, c.Function) end
+                end
+            end
+        end)
+    end
+
+    local data = Steal.Data[prompt]
+    if not data.ready then return end
+    data.ready = false
+    isStealing = true
+
+    updateProgressVisuals(0, "Cargando...")
+
+    local pausePercent = (currentMode == "V1") and V1_STOP_PERCENT or V2_STOP_PERCENT
+    local pauseRatio = pausePercent / 100
+
+    task.spawn(function()
+        for _, f in ipairs(data.hold) do task.spawn(f) end
+
+        local startTime = tick()
+        local duration = Steal.StealDuration
+        local stopTime = duration * pauseRatio
+        local promptFired = false
+        local phase = 1
+        local phase2Started = false
+        local phase2StartTime = 0
+        local phase2Timeout = math.max(2.99 - stopTime - math.max(duration - stopTime, 0), 0.05)
+
+        -- FASE 1: Subir hasta el porcentaje de pausa (70% o 90%)
+        while isStealing and Steal.AutoStealEnabled and phase == 1 do
+            local elapsed = tick() - startTime
+            if elapsed >= stopTime then
+                phase = 2
+                phase2Started = true
+                phase2StartTime = tick()
+                break
+            end
+            local progress = math.clamp(elapsed / duration, 0, pauseRatio)
+            updateProgressVisuals(progress, "Cargando...")
+            if not prompt.Parent or not prompt.Parent.Parent then break end
+            local char = LP.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > Steal.StealRadius then
+                break
+            end
+            task.wait()
+        end
+
+        if phase2Started then
+            updateProgressVisuals(pauseRatio, "Esperando rango (" .. autoGrabSetDelayRadius .. ")...")
+        end
+
+        -- FASE 2: Esperar hasta estar en rango 9 o timeout
+        while isStealing and Steal.AutoStealEnabled and phase == 2 do
+            if tick() - phase2StartTime >= phase2Timeout then
+                updateProgressVisuals(0, "Buscando objetivo...")
+                data.ready = true
+                isStealing = false
+                task.wait()
+                local newPrompt, newName = findNearestPrompt()
+                if newPrompt then executeSteal(newPrompt, newName) end
+                return
+            end
+
+            if not prompt.Parent or not prompt.Parent.Parent then
+                isStealing = false
+                updateProgressVisuals(0, "Buscando objetivo...")
+                data.ready = true
+                return
+            end
+
+            local char = LP.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local dist = (hrp.Position - prompt.Parent.Parent.Position).Magnitude
+                if dist <= autoGrabSetDelayRadius then
+                    phase = 3
+                    break
+                elseif dist > Steal.StealRadius then
+                    isStealing = false
+                    updateProgressVisuals(0, "Buscando objetivo...")
+                    data.ready = true
+                    return
+                end
+            end
+            task.wait()
+        end
+
+        -- FASE 3: Subir de pausePercent a 100%
+        if isStealing and Steal.AutoStealEnabled and phase == 3 then
+            local fillStart = tick()
+            local fillDuration = math.max(duration - stopTime, 0.05)
+            while true do
+                local fp = math.clamp((tick() - fillStart) / fillDuration, 0, 1)
+                local totalProgress = pauseRatio + fp * (1 - pauseRatio)
+                updateProgressVisuals(totalProgress, "Completando robo...")
+                if fp >= 1 and not promptFired then
+                    promptFired = true
+                    pcall(function()
+                        for _, f in ipairs(data.trigger) do task.spawn(f) end
+                        local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+                        if remote and podName then
+                            remote:FireServer(podName)
+                        end
+                        if prompt then
+                            prompt:Fire()
+                        end
+                    end)
+                    break
+                end
+                task.wait()
+            end
+        end
+
+        updateProgressVisuals(0, Steal.AutoStealEnabled and "Buscando objetivo..." or "Inactivo")
+        data.ready = true
+        isStealing = false
+    end)
+end
+
+-- ============================================================
+-- START / STOP AUTO STEAL
+-- ============================================================
+local function startAutoSteal()
+    if Conns.autoSteal then return end
+    if statusLbl then statusLbl.Text = "Buscando objetivo..." end
+    Conns.autoSteal = RunService.Heartbeat:Connect(function()
+        if not Steal.AutoStealEnabled or isStealing then return end
+        local p, n = findNearestPrompt()
+        if p then executeSteal(p, n) end
+    end)
+end
+
+local function stopAutoSteal()
+    if Conns.autoSteal then
+        Conns.autoSteal:Disconnect()
+        Conns.autoSteal = nil
+    end
+    isStealing = false
+    if progressFill then
+        tween(progressFill, TweenInfo.new(0.25, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0, 0, 1, 0) })
+    end
+    if progressKnob then
+        tween(progressKnob, TweenInfo.new(0.25, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0, 0, 0.5, 0) })
+    end
+    if progressPct then progressPct.Text = "0%" end
+    if statusLbl then statusLbl.Text = "Inactivo" end
+end
+
+-- ============================================================
+-- INTRO ANIMADA (4 SEGUNDOS - "FLUX DUELS")
+-- ============================================================
+local function playIntro(gui, onComplete)
+    local overlay = Instance.new("Frame")
+    overlay.Name = "FluxIntroOverlay"
+    overlay.Size = UDim2.new(1, 0, 1, 0)
+    overlay.Position = UDim2.new(0, 0, 0, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(6, 4, 12)
+    overlay.BackgroundTransparency = 1
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 100
+    overlay.Parent = gui
+
+    local centerHolder = Instance.new("Frame")
+    centerHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+    centerHolder.Size = UDim2.new(0, 460, 0, 140)
+    centerHolder.Position = UDim2.new(0.5, 0, 0.5, 0)
+    centerHolder.BackgroundTransparency = 1
+    centerHolder.ZIndex = 101
+    centerHolder.Parent = overlay
+
+    local introScale = Instance.new("UIScale")
+    introScale.Scale = 0.8
+    introScale.Parent = centerHolder
+
+    local introTitle = Instance.new("TextLabel")
+    introTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+    introTitle.Size = UDim2.new(1, 0, 0, 64)
+    introTitle.Position = UDim2.new(0.5, 0, 0.38, 16)
+    introTitle.BackgroundTransparency = 1
+    introTitle.Text = "FLUX DUELS"
+    introTitle.TextColor3 = COLORS.TextMain
+    introTitle.TextTransparency = 1
+    introTitle.Font = Enum.Font.GothamBlack
+    introTitle.TextSize = 52
+    introTitle.ZIndex = 102
+    introTitle.Parent = centerHolder
+
+    local introGrad = Instance.new("UIGradient")
+    introGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.AccentBright),
+        ColorSequenceKeypoint.new(0.5, COLORS.TextMain),
+        ColorSequenceKeypoint.new(1, COLORS.Accent)
+    })
+    introGrad.Offset = Vector2.new(-0.6, 0)
+    introGrad.Parent = introTitle
+
+    local introTitleStroke = Instance.new("UIStroke")
+    introTitleStroke.Color = COLORS.Accent
+    introTitleStroke.Thickness = 2
+    introTitleStroke.Transparency = 1
+    introTitleStroke.Parent = introTitle
+
+    local accentLine = Instance.new("Frame")
+    accentLine.AnchorPoint = Vector2.new(0.5, 0.5)
+    accentLine.Size = UDim2.new(0, 0, 0, 3)
+    accentLine.Position = UDim2.new(0.5, 0, 0.64, 0)
+    accentLine.BackgroundColor3 = COLORS.AccentBright
+    accentLine.BackgroundTransparency = 1
+    accentLine.BorderSizePixel = 0
+    accentLine.ZIndex = 102
+    accentLine.Parent = centerHolder
+    Instance.new("UICorner", accentLine).CornerRadius = UDim.new(1, 0)
+
+    local lineGrad = Instance.new("UIGradient")
+    lineGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1),
+        NumberSequenceKeypoint.new(0.2, 0),
+        NumberSequenceKeypoint.new(0.8, 0),
+        NumberSequenceKeypoint.new(1, 1)
+    })
+    lineGrad.Parent = accentLine
+
+    local introSub = Instance.new("TextLabel")
+    introSub.AnchorPoint = Vector2.new(0.5, 0.5)
+    introSub.Size = UDim2.new(1, 0, 0, 22)
+    introSub.Position = UDim2.new(0.5, 0, 0.80, 8)
+    introSub.BackgroundTransparency = 1
+    introSub.Text = "A U T O   S T E A L"
+    introSub.TextColor3 = COLORS.AccentBright
+    introSub.TextTransparency = 1
+    introSub.Font = Enum.Font.GothamBold
+    introSub.TextSize = 13
+    introSub.ZIndex = 102
+    introSub.Parent = centerHolder
+
+    task.spawn(function()
+        -- 0.0s -> 0.75s: Oscurecimiento y entrada suave de FLUX DUELS
+        tween(overlay, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.42 })
+        tween(introScale, TweenInfo.new(0.75, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.0 })
+        tween(introTitle, TweenInfo.new(0.7, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            TextTransparency = 0,
+            Position = UDim2.new(0.5, 0, 0.38, 0)
+        })
+        tween(introTitleStroke, TweenInfo.new(0.7, Enum.EasingStyle.Quad), { Transparency = 0.45 })
+
+        task.wait(0.45)
+
+        -- 0.45s -> 1.15s: Línea luminosa y subtítulo
+        tween(accentLine, TweenInfo.new(0.65, Enum.EasingStyle.Expo, Enum.EasingDirection.Out), {
+            Size = UDim2.new(0, 260, 0, 3),
+            BackgroundTransparency = 0
+        })
+        tween(introSub, TweenInfo.new(0.6, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            TextTransparency = 0.15,
+            Position = UDim2.new(0.5, 0, 0.80, 0)
+        })
+
+        -- 0.45s -> 3.15s: Brillo animado recorriendo el título
+        tween(introGrad, TweenInfo.new(2.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+            Offset = Vector2.new(0.6, 0)
+        })
+
+        task.wait(2.75) -- Total acumulado: ~3.20s
+
+        -- 3.20s -> 4.00s: Desvanecimiento suave y lanzamiento de la GUI
+        tween(introScale, TweenInfo.new(0.75, Enum.EasingStyle.Quart, Enum.EasingDirection.In), { Scale = 1.08 })
+        tween(introTitle, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { TextTransparency = 1 })
+        tween(introTitleStroke, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Transparency = 1 })
+        tween(introSub, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { TextTransparency = 1 })
+        tween(accentLine, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.new(0, 0, 0, 3),
+            BackgroundTransparency = 1
+        })
+        tween(overlay, TweenInfo.new(0.8, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+
+        task.wait(0.45)
+        if onComplete then onComplete() end
+
+        task.wait(0.4)
+        overlay:Destroy()
+    end)
+end
+
+-- ============================================================
+-- CREAR GUI CÁPSULA COMPACTA (RECTANGULAR + 2 MEDIOS CÍRCULOS)
+-- ============================================================
+local function createGUI()
+    local CoreGui = game:GetService("CoreGui")
+    local oldGui = CoreGui:FindFirstChild("FluxAutoSteal")
+    if oldGui then oldGui:Destroy() end
+    local legacyGui = CoreGui:FindFirstChild("Unknown")
+    if legacyGui then legacyGui:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FluxAutoSteal"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = CoreGui
+
+    local viewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    -- Escala inicial más compacta y cómoda
+    local currentScale = math.clamp((viewport.X - 40) / 540, 0.55, 0.88)
+    local targetPos = UDim2.new(0.5, 0, 0.14, 0)
+
+    -- Contenedor principal compacto en forma de cápsula (390 x 72)
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "FluxCapsule"
+    mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    mainFrame.Size = UDim2.new(0, 390, 0, 72)
+    mainFrame.Position = UDim2.new(0.5, 0, -0.08, 0) -- Fuera de pantalla para la entrada dinámica
+    mainFrame.BackgroundColor3 = COLORS.Bg
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.Visible = false
+    mainFrame.Parent = gui
+
+    local uiScale = Instance.new("UIScale")
+    uiScale.Scale = 0.01
+    uiScale.Parent = mainFrame
+
+    -- Radio 1.0 = medio círculo perfecto en ambos bordes
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(1, 0)
+    mainCorner.Parent = mainFrame
+
+    local mainGrad = Instance.new("UIGradient")
+    mainGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 12, 38)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(11, 7, 20)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 12, 38))
+    })
+    mainGrad.Rotation = 0
+    mainGrad.Parent = mainFrame
+
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Color = COLORS.Accent
+    mainStroke.Thickness = 2
+    mainStroke.Transparency = 0.25
+    mainStroke.Parent = mainFrame
+
+    -- ========================================================
+    -- 1. EXTREMO IZQUIERDO (Botón Circular ON / OFF en el semicírculo)
+    -- ========================================================
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Name = "AutoStealToggle"
+    toggleBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+    toggleBtn.Size = UDim2.new(0, 48, 0, 48)
+    toggleBtn.Position = UDim2.new(0, 36, 0.5, 0)
+    toggleBtn.BackgroundColor3 = COLORS.Off
+    toggleBtn.Text = "OFF"
+    toggleBtn.TextColor3 = COLORS.TextMuted
+    toggleBtn.Font = Enum.Font.GothamBlack
+    toggleBtn.TextSize = 12
+    toggleBtn.AutoButtonColor = false
+    toggleBtn.Parent = mainFrame
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(1, 0)
+
+    local toggleStroke = Instance.new("UIStroke")
+    toggleStroke.Color = COLORS.AccentDark
+    toggleStroke.Thickness = 2
+    toggleStroke.Parent = toggleBtn
+
+    local statusDot = Instance.new("Frame")
+    statusDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    statusDot.Size = UDim2.new(0, 8, 0, 8)
+    statusDot.Position = UDim2.new(0.84, 0, 0.16, 0)
+    statusDot.BackgroundColor3 = COLORS.TextMuted
+    statusDot.BorderSizePixel = 0
+    statusDot.ZIndex = 3
+    statusDot.Parent = toggleBtn
+    Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
+
+    local dotStroke = Instance.new("UIStroke")
+    dotStroke.Color = COLORS.Bg
+    dotStroke.Thickness = 1.6
+    dotStroke.Parent = statusDot
+
+    -- ========================================================
+    -- 2. ZONA CENTRAL (Título, Radio, V1/V2 y Barra de Progreso)
+    -- ========================================================
+    local centerArea = Instance.new("Frame")
+    centerArea.Name = "CenterArea"
+    centerArea.Size = UDim2.new(0, 244, 0, 58)
+    centerArea.Position = UDim2.new(0, 72, 0, 7)
+    centerArea.BackgroundTransparency = 1
+    centerArea.Parent = mainFrame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0, 126, 0, 20)
+    title.Position = UDim2.new(0, 0, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "FLUX AUTO STEAL"
+    title.TextColor3 = COLORS.TextMain
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = centerArea
+
+    local titleGrad = Instance.new("UIGradient")
+    titleGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.TextMain),
+        ColorSequenceKeypoint.new(1, COLORS.AccentBright)
+    })
+    titleGrad.Parent = title
+
+    -- Etiqueta de Radio
+    local radBadge = Instance.new("Frame")
+    radBadge.Size = UDim2.new(0, 40, 0, 18)
+    radBadge.Position = UDim2.new(0, 129, 0, 1)
+    radBadge.BackgroundColor3 = COLORS.BgSecondary
+    radBadge.BorderSizePixel = 0
+    radBadge.Parent = centerArea
+    Instance.new("UICorner", radBadge).CornerRadius = UDim.new(1, 0)
+
+    local radStroke = Instance.new("UIStroke")
+    radStroke.Color = COLORS.AccentDark
+    radStroke.Thickness = 1
+    radStroke.Parent = radBadge
+
+    progressRadLbl = Instance.new("TextLabel")
+    progressRadLbl.Size = UDim2.new(1, 0, 1, 0)
+    progressRadLbl.BackgroundTransparency = 1
+    progressRadLbl.Text = string.format("R:%d", Steal.StealRadius)
+    progressRadLbl.TextColor3 = COLORS.AccentBright
+    progressRadLbl.Font = Enum.Font.GothamBlack
+    progressRadLbl.TextSize = 10
+    progressRadLbl.Parent = radBadge
+
+    -- Selector deslizante V1 / V2
+    local modeBox = Instance.new("Frame")
+    modeBox.Size = UDim2.new(0, 68, 0, 18)
+    modeBox.AnchorPoint = Vector2.new(1, 0)
+    modeBox.Position = UDim2.new(1, 0, 0, 1)
+    modeBox.BackgroundColor3 = COLORS.BgSecondary
+    modeBox.BorderSizePixel = 0
+    modeBox.Parent = centerArea
+    Instance.new("UICorner", modeBox).CornerRadius = UDim.new(1, 0)
+
+    local modeStroke = Instance.new("UIStroke")
+    modeStroke.Color = COLORS.AccentDark
+    modeStroke.Thickness = 1
+    modeStroke.Parent = modeBox
+
+    local modeSlider = Instance.new("Frame")
+    modeSlider.Size = UDim2.new(0.5, -3, 1, -4)
+    modeSlider.Position = UDim2.new(0.5, 1, 0, 2)
+    modeSlider.BackgroundColor3 = COLORS.Accent
+    modeSlider.BorderSizePixel = 0
+    modeSlider.Parent = modeBox
+    Instance.new("UICorner", modeSlider).CornerRadius = UDim.new(1, 0)
+
+    local v1Btn = Instance.new("TextButton")
+    v1Btn.Size = UDim2.new(0.5, 0, 1, 0)
+    v1Btn.BackgroundTransparency = 1
+    v1Btn.Text = "V1"
+    v1Btn.TextColor3 = COLORS.TextMuted
+    v1Btn.Font = Enum.Font.GothamBold
+    v1Btn.TextSize = 10
+    v1Btn.ZIndex = 2
+    v1Btn.Parent = modeBox
+
+    local v2Btn = Instance.new("TextButton")
+    v2Btn.Size = UDim2.new(0.5, 0, 1, 0)
+    v2Btn.Position = UDim2.new(0.5, 0, 0, 0)
+    v2Btn.BackgroundTransparency = 1
+    v2Btn.Text = "V2"
+    v2Btn.TextColor3 = COLORS.TextMain
+    v2Btn.Font = Enum.Font.GothamBlack
+    v2Btn.TextSize = 10
+    v2Btn.ZIndex = 2
+    v2Btn.Parent = modeBox
+
+    -- Estado + Porcentaje
+    statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(0.75, 0, 0, 14)
+    statusLbl.Position = UDim2.new(0, 1, 0, 25)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = "Inactivo"
+    statusLbl.TextColor3 = COLORS.TextMuted
+    statusLbl.Font = Enum.Font.GothamMedium
+    statusLbl.TextSize = 10
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.Parent = centerArea
+
+    progressPct = Instance.new("TextLabel")
+    progressPct.Size = UDim2.new(0.25, 0, 0, 14)
+    progressPct.Position = UDim2.new(0.75, 0, 0, 25)
+    progressPct.BackgroundTransparency = 1
+    progressPct.Text = "0%"
+    progressPct.TextColor3 = COLORS.TextMain
+    progressPct.Font = Enum.Font.GothamBlack
+    progressPct.TextSize = 10
+    progressPct.TextXAlignment = Enum.TextXAlignment.Right
+    progressPct.Parent = centerArea
+
+    -- Barra de progreso compacta
+    local barBg = Instance.new("Frame")
+    barBg.Name = "ProgressBackground"
+    barBg.Size = UDim2.new(1, 0, 0, 9)
+    barBg.Position = UDim2.new(0, 0, 0, 44)
+    barBg.BackgroundColor3 = COLORS.BgSecondary
+    barBg.BorderSizePixel = 0
+    barBg.Parent = centerArea
+    Instance.new("UICorner", barBg).CornerRadius = UDim.new(1, 0)
+
+    local barStroke = Instance.new("UIStroke")
+    barStroke.Color = COLORS.AccentDark
+    barStroke.Thickness = 1
+    barStroke.Parent = barBg
+
+    progressFill = Instance.new("Frame")
+    progressFill.Name = "ProgressFill"
+    progressFill.Size = UDim2.new(0, 0, 1, 0)
+    progressFill.BackgroundColor3 = COLORS.Accent
+    progressFill.BorderSizePixel = 0
+    progressFill.Parent = barBg
+    Instance.new("UICorner", progressFill).CornerRadius = UDim.new(1, 0)
+
+    local fillGrad = Instance.new("UIGradient")
+    fillGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.AccentDark),
+        ColorSequenceKeypoint.new(0.55, COLORS.Accent),
+        ColorSequenceKeypoint.new(1, COLORS.AccentBright)
+    })
+    fillGrad.Parent = progressFill
+
+    progressKnob = Instance.new("Frame")
+    progressKnob.Name = "ProgressKnob"
+    progressKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+    progressKnob.Size = UDim2.new(0, 13, 0, 13)
+    progressKnob.Position = UDim2.new(0, 0, 0.5, 0)
+    progressKnob.BackgroundColor3 = COLORS.TextMain
+    progressKnob.BorderSizePixel = 0
+    progressKnob.ZIndex = 4
+    progressKnob.Parent = barBg
+    Instance.new("UICorner", progressKnob).CornerRadius = UDim.new(1, 0)
+
+    local knobStroke = Instance.new("UIStroke")
+    knobStroke.Color = COLORS.Accent
+    knobStroke.Thickness = 2
+    knobStroke.Parent = progressKnob
+
+    -- ========================================================
+    -- 3. EXTREMO DERECHO (Candado, − y + encajados en el semicírculo)
+    -- ========================================================
+    local function makeRoundBtn(text, posX, posY, textSize)
+        local btn = Instance.new("TextButton")
+        btn.AnchorPoint = Vector2.new(0.5, 0.5)
+        btn.Size = UDim2.new(0, 22, 0, 22)
+        btn.Position = UDim2.new(0, posX, 0, posY)
+        btn.BackgroundColor3 = COLORS.BgSecondary
+        btn.Text = text
+        btn.TextColor3 = COLORS.AccentBright
+        btn.Font = Enum.Font.GothamBlack
+        btn.TextSize = textSize or 12
+        btn.AutoButtonColor = false
+        btn.Parent = mainFrame
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+
+        local st = Instance.new("UIStroke")
+        st.Color = COLORS.AccentDark
+        st.Thickness = 1
+        st.Parent = btn
+
+        btn.MouseEnter:Connect(function()
+            tween(btn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.AccentDark, TextColor3 = COLORS.TextMain })
+            tween(st, TweenInfo.new(0.15), { Color = COLORS.AccentBright })
+        end)
+        btn.MouseLeave:Connect(function()
+            tween(btn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.BgSecondary, TextColor3 = COLORS.AccentBright })
+            tween(st, TweenInfo.new(0.15), { Color = COLORS.AccentDark })
+        end)
+        return btn, st
+    end
+
+    local lockBtn, lockStroke = makeRoundBtn("🔒", 350, 22, 11)
+    local minusBtn = makeRoundBtn("−", 336, 48, 14)
+    local plusBtn = makeRoundBtn("+", 362, 48, 14)
+
+    -- ========================================================
+    -- LÓGICA DE INTERACCIÓN Y ANIMACIONES
+    -- ========================================================
+
+    -- 1. Arrastre suave (PC y Móvil) con Candado
+    local isLocked = true
+    local dragging = false
+    local dragStart, startPos
+
+    lockBtn.MouseButton1Click:Connect(function()
+        isLocked = not isLocked
+        lockBtn.Text = isLocked and "🔒" or "🔓"
+        tween(lockBtn, TweenInfo.new(0.2), {
+            BackgroundColor3 = isLocked and COLORS.BgSecondary or COLORS.Accent
+        })
+        tween(lockStroke, TweenInfo.new(0.2), {
+            Color = isLocked and COLORS.AccentDark or COLORS.AccentBright
+        })
+    end)
+
+    mainFrame.InputBegan:Connect(function(input)
+        if isLocked then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = mainFrame.Position
+        end
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            local newPos = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+            tween(mainFrame, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = newPos })
+        end
+    end)
+
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    -- 2. Escalado suave con UIScale
+    local function applyScale()
+        tween(uiScale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = currentScale })
+    end
+
+    minusBtn.MouseButton1Click:Connect(function()
+        currentScale = math.max(0.45, currentScale - 0.08)
+        applyScale()
+    end)
+
+    plusBtn.MouseButton1Click:Connect(function()
+        currentScale = math.min(1.15, currentScale + 0.08)
+        applyScale()
+    end)
+
+    -- 3. Selector de Modo V1 / V2
+    local function setMode(mode)
+        currentMode = mode
+        if mode == "V1" then
+            tween(modeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0, 2, 0, 2) })
+            v1Btn.TextColor3 = COLORS.TextMain
+            v1Btn.Font = Enum.Font.GothamBlack
+            v2Btn.TextColor3 = COLORS.TextMuted
+            v2Btn.Font = Enum.Font.GothamBold
+        else
+            tween(modeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0.5, 1, 0, 2) })
+            v2Btn.TextColor3 = COLORS.TextMain
+            v2Btn.Font = Enum.Font.GothamBlack
+            v1Btn.TextColor3 = COLORS.TextMuted
+            v1Btn.Font = Enum.Font.GothamBold
+        end
+    end
+
+    v1Btn.MouseButton1Click:Connect(function() setMode("V1") end)
+    v2Btn.MouseButton1Click:Connect(function() setMode("V2") end)
+
+    -- 4. Botón Circular ON / OFF con efecto elástico
+    local function updateToggleVisuals()
+        if Steal.AutoStealEnabled then
+            toggleBtn.Text = "ON"
+            tween(toggleBtn, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, 50, 0, 50),
+                BackgroundColor3 = COLORS.On,
+                TextColor3 = COLORS.TextMain
+            })
+            tween(toggleStroke, TweenInfo.new(0.25), { Color = COLORS.AccentBright })
+            tween(mainStroke, TweenInfo.new(0.25), { Color = COLORS.AccentBright, Transparency = 0.05 })
+            tween(statusDot, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.Success })
+        else
+            toggleBtn.Text = "OFF"
+            tween(toggleBtn, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, 48, 0, 48),
+                BackgroundColor3 = COLORS.Off,
+                TextColor3 = COLORS.TextMuted
+            })
+            tween(toggleStroke, TweenInfo.new(0.25), { Color = COLORS.AccentDark })
+            tween(mainStroke, TweenInfo.new(0.25), { Color = COLORS.Accent, Transparency = 0.35 })
+            tween(statusDot, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.TextMuted })
+        end
+    end
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        Steal.AutoStealEnabled = not Steal.AutoStealEnabled
+        if Steal.AutoStealEnabled then
+            startAutoSteal()
+        else
+            stopAutoSteal()
+        end
+        updateToggleVisuals()
+    end)
+
+    updateToggleVisuals()
+    setMode("V2")
+
+    -- Reproducir Intro de 4s y lanzar la entrada dinámica del script
+    playIntro(gui, function()
+        mainFrame.Visible = true
+        uiScale.Scale = 0.65
+        tween(mainFrame, TweenInfo.new(0.65, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Position = targetPos })
+        tween(uiScale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = currentScale })
+    end)
+end
+
+-- ============================================================
+-- INICIAR
+-- ============================================================
+createGUI()
+print("🚀 FLUX DUELS | FLUX AUTO STEAL CARGADO")
