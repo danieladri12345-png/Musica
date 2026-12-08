@@ -1,0 +1,2101 @@
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local HS = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+
+local LP = Players.LocalPlayer
+
+-- ============================================================
+-- AUTO SAVE / LOAD CONFIG
+-- ============================================================
+local CONFIG_FILE = "FluxDuelsHub_Config.json"
+
+local Config = {
+    mode = "V2",
+    v2StopPercent = 85,
+    pingEnabled = true,
+    showTrail = true,
+    showBillboard = true,
+    isLocked = true,
+    showCapsule = true,
+    hubKeybind = "RightShift",
+    antiBatKeybind = "B",
+    pos = nil,    -- posición cápsula {xs, xo, ys, yo}
+    hubPos = nil  -- posición hub {xs, xo, ys, yo}
+}
+
+local function keyNameToEnum(name, fallback)
+    if type(name) == "string" and Enum.KeyCode[name] then
+        return Enum.KeyCode[name]
+    end
+    return fallback
+end
+
+local function loadConfig()
+    pcall(function()
+        if isfile and readfile and isfile(CONFIG_FILE) then
+            local raw = readfile(CONFIG_FILE)
+            local decoded = HS:JSONDecode(raw)
+            if type(decoded) == "table" then
+                if decoded.mode == "V1" or decoded.mode == "V2" then
+                    Config.mode = decoded.mode
+                end
+                if type(decoded.v2StopPercent) == "number" then
+                    Config.v2StopPercent = math.clamp(math.floor(decoded.v2StopPercent + 0.5), 1, 99)
+                end
+                if type(decoded.pingEnabled) == "boolean" then
+                    Config.pingEnabled = decoded.pingEnabled
+                end
+                if type(decoded.showTrail) == "boolean" then
+                    Config.showTrail = decoded.showTrail
+                end
+                if type(decoded.showBillboard) == "boolean" then
+                    Config.showBillboard = decoded.showBillboard
+                end
+                if type(decoded.isLocked) == "boolean" then
+                    Config.isLocked = decoded.isLocked
+                end
+                if type(decoded.showCapsule) == "boolean" then
+                    Config.showCapsule = decoded.showCapsule
+                end
+                if type(decoded.hubKeybind) == "string" and Enum.KeyCode[decoded.hubKeybind] then
+                    Config.hubKeybind = decoded.hubKeybind
+                end
+                if type(decoded.antiBatKeybind) == "string" and Enum.KeyCode[decoded.antiBatKeybind] then
+                    Config.antiBatKeybind = decoded.antiBatKeybind
+                end
+                if type(decoded.pos) == "table" and decoded.pos.xs and decoded.pos.xo and decoded.pos.ys and decoded.pos.yo then
+                    Config.pos = decoded.pos
+                end
+                if type(decoded.hubPos) == "table" and decoded.hubPos.xs and decoded.hubPos.xo and decoded.hubPos.ys and decoded.hubPos.yo then
+                    Config.hubPos = decoded.hubPos
+                end
+            end
+        end
+    end)
+end
+
+local function saveConfig()
+    pcall(function()
+        if writefile then
+            writefile(CONFIG_FILE, HS:JSONEncode(Config))
+        end
+    end)
+end
+
+loadConfig()
+
+-- ============================================================
+-- PALETA DE COLORES FLUX HUB
+-- ============================================================
+local COLORS = {
+    Bg = Color3.fromRGB(11, 8, 20),
+    BgPanel = Color3.fromRGB(16, 11, 29),
+    BgSecondary = Color3.fromRGB(24, 16, 42),
+    BgCard = Color3.fromRGB(20, 14, 35),
+    Accent = Color3.fromRGB(170, 75, 245),
+    AccentBright = Color3.fromRGB(215, 160, 255),
+    AccentDark = Color3.fromRGB(85, 35, 130),
+    TextMain = Color3.fromRGB(248, 240, 255),
+    TextMuted = Color3.fromRGB(165, 140, 205),
+    Off = Color3.fromRGB(32, 23, 50),
+    On = Color3.fromRGB(155, 65, 235),
+    Success = Color3.fromRGB(130, 255, 185),
+    Warn = Color3.fromRGB(255, 200, 90)
+}
+
+local function tween(obj, info, props)
+    local ok, t = pcall(function()
+        local tw = TS:Create(obj, info, props)
+        tw:Play()
+        return tw
+    end)
+    return ok and t or nil
+end
+
+-- ============================================================
+-- VARIABLES PRINCIPALES (AUTO STEAL)
+-- ============================================================
+local Steal = {
+    AutoStealEnabled = false,
+    StealRadius = 61,
+    StealDuration = 1.3,
+    StealDelay = 0.25,
+    Data = {}
+}
+
+local isStealing = false
+local autoGrabSetDelayRadius = 9
+local Conns = { autoSteal = nil, pingTracker = nil }
+
+local progressFill = nil
+local progressKnob = nil
+local progressPct = nil
+local statusLbl = nil
+
+-- Callbacks de sincronización entre Cápsula y Hub
+local syncCallbacks = {
+    stealToggle = {},
+    stealMode = {},
+    v2Percent = {},
+    pingToggles = {},
+    antiBat = {},
+    keybinds = {},
+    capsuleVis = {}
+}
+
+local currentMode = Config.mode
+local V2_STOP_PERCENT = Config.v2StopPercent
+
+local function setV2StopPercent(value, updateInputs)
+    local clean = tostring(value):gsub("[^%d]", "")
+    local num = tonumber(clean)
+    if num then
+        V2_STOP_PERCENT = math.clamp(math.floor(num + 0.5), 1, 99)
+        Config.v2StopPercent = V2_STOP_PERCENT
+        saveConfig()
+    end
+    if updateInputs then
+        for _, fn in ipairs(syncCallbacks.v2Percent) do
+            fn(V2_STOP_PERCENT)
+        end
+    end
+    return V2_STOP_PERCENT
+end
+
+local function updateProgressVisuals(ratio, statusText)
+    ratio = math.clamp(ratio or 0, 0, 1)
+    if progressFill then
+        progressFill.Size = UDim2.new(ratio, 0, 1, 0)
+    end
+    if progressKnob then
+        progressKnob.Position = UDim2.new(ratio, 0, 0.5, 0)
+    end
+    if progressPct then
+        progressPct.Text = math.floor(ratio * 100) .. "%"
+    end
+    if statusLbl and statusText then
+        statusLbl.Text = statusText
+    end
+end
+
+-- ============================================================
+-- MÓDULO ANTI-BAT (CON KEYBIND PC Y AUTO-REACTIVACIÓN)
+-- ============================================================
+local antiBatEnabled = false
+local AntiBat = { Connection = nil }
+local ANTIBAT_RANGE = 4000
+
+local function stopAntiBat()
+    antiBatEnabled = false
+    if AntiBat.Connection then
+        AntiBat.Connection:Disconnect()
+        AntiBat.Connection = nil
+    end
+end
+
+local function startAntiBat()
+    stopAntiBat()
+    antiBatEnabled = true
+    AntiBat.Connection = RunService.Heartbeat:Connect(function()
+        if not antiBatEnabled then
+            return
+        end
+        local character = LP.Character
+        if not character then
+            return
+        end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp then
+            return
+        end
+        local v = hrp.Velocity
+        hrp.Velocity = Vector3.new(
+            math.random(-ANTIBAT_RANGE, ANTIBAT_RANGE),
+            v.Y,
+            math.random(-ANTIBAT_RANGE, ANTIBAT_RANGE)
+        )
+        RunService.RenderStepped:Wait()
+        if hrp and hrp.Parent then
+            hrp.Velocity = v
+        end
+    end)
+end
+
+local function setAntiBatState(state)
+    if state then
+        startAntiBat()
+    else
+        stopAntiBat()
+    end
+    for _, fn in ipairs(syncCallbacks.antiBat) do
+        fn(antiBatEnabled)
+    end
+end
+
+LP.CharacterAdded:Connect(function()
+    task.wait(0.3)
+    if antiBatEnabled then
+        startAntiBat()
+    end
+end)
+
+-- ============================================================
+-- MÓDULO PING & SERVER POSITION TRACKER
+-- ============================================================
+local pingEnabled = Config.pingEnabled
+local showTrail = Config.showTrail
+local showBillboard = Config.showBillboard
+local pingHistory = {}
+local currentTrail = nil
+local currentAtt0 = nil
+local currentAtt1 = nil
+
+if workspace:FindFirstChild("ServerPosMarker") then
+    workspace.ServerPosMarker:Destroy()
+end
+
+local marker = Instance.new("Part")
+marker.Name = "ServerPosMarker"
+marker.Size = Vector3.new(2, 5, 2)
+marker.Anchored = true
+marker.CanCollide = false
+marker.CanQuery = false
+marker.CanTouch = false
+marker.Material = Enum.Material.Neon
+marker.Transparency = 0.45
+marker.Color = Color3.fromRGB(0, 255, 100)
+marker.Parent = workspace
+
+local billboard = Instance.new("BillboardGui")
+billboard.Name = "PingBillboard"
+billboard.Size = UDim2.new(0, 150, 0, 36)
+billboard.StudsOffset = Vector3.new(0, 3.6, 0)
+billboard.AlwaysOnTop = true
+billboard.Enabled = showBillboard
+billboard.Parent = marker
+
+local billLabel = Instance.new("TextLabel")
+billLabel.Size = UDim2.new(1, 0, 1, 0)
+billLabel.BackgroundTransparency = 1
+billLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+billLabel.TextStrokeTransparency = 0
+billLabel.Font = Enum.Font.GothamBold
+billLabel.TextSize = 13
+billLabel.Text = "-- ms | 0 studs"
+billLabel.Parent = billboard
+
+local function setupTrail(hrp)
+    if hrp:FindFirstChild("PingTrail") then
+        currentTrail = hrp.PingTrail
+        currentAtt0 = hrp:FindFirstChild("PingTrailAtt0")
+        currentAtt1 = hrp:FindFirstChild("PingTrailAtt1")
+        return
+    end
+
+    local att0 = Instance.new("Attachment")
+    att0.Name = "PingTrailAtt0"
+    att0.Position = Vector3.new(0, 1.5, 0)
+    att0.Parent = hrp
+
+    local att1 = Instance.new("Attachment")
+    att1.Name = "PingTrailAtt1"
+    att1.Position = Vector3.new(0, -1.5, 0)
+    att1.Parent = hrp
+
+    local trail = Instance.new("Trail")
+    trail.Name = "PingTrail"
+    trail.Attachment0 = att0
+    trail.Attachment1 = att1
+    trail.FaceCamera = true
+    trail.LightEmission = 1
+    trail.Enabled = pingEnabled and showTrail
+    trail.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.2),
+        NumberSequenceKeypoint.new(1, 0.85)
+    })
+    trail.Parent = hrp
+
+    currentAtt0 = att0
+    currentAtt1 = att1
+    currentTrail = trail
+end
+
+local function getPingMs()
+    local ok, ping = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    return ok and ping or 0
+end
+
+local function updatePingVisualsState()
+    marker.Transparency = pingEnabled and 0.45 or 1
+    billboard.Enabled = pingEnabled and showBillboard
+    if currentTrail then
+        currentTrail.Enabled = pingEnabled and showTrail
+    end
+    for _, fn in ipairs(syncCallbacks.pingToggles) do
+        fn()
+    end
+end
+
+-- ============================================================
+-- FUNCIONES UTILITY Y EXECUTE STEAL
+-- ============================================================
+local function isMyPlotByName(plotName)
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    local plot = plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yb = sign:FindFirstChild("YourBase")
+        if yb and yb:IsA("BillboardGui") then
+            return yb.Enabled == true
+        end
+    end
+    return false
+end
+
+local function findNearestPrompt()
+    local char = LP.Character
+    if not char then return nil, nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil, nil end
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return nil, nil end
+
+    local nearestPrompt, nearestDist, nearestName = nil, math.huge, nil
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        if isMyPlotByName(plot.Name) then continue end
+        local pods = plot:FindFirstChild("AnimalPodiums")
+        if not pods then continue end
+        for _, pod in ipairs(pods:GetChildren()) do
+            pcall(function()
+                local base = pod:FindFirstChild("Base")
+                local spawn = base and base:FindFirstChild("Spawn")
+                if spawn then
+                    local dist = (spawn.Position - root.Position).Magnitude
+                    if dist < nearestDist and dist <= Steal.StealRadius then
+                        local att = spawn:FindFirstChild("PromptAttachment")
+                        if att then
+                            for _, child in ipairs(att:GetChildren()) do
+                                if child:IsA("ProximityPrompt") and child.ActionText and child.ActionText:find("Steal") then
+                                    nearestPrompt = child
+                                    nearestDist = dist
+                                    nearestName = pod.Name
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    return nearestPrompt, nearestName
+end
+
+local function executeSteal(prompt, podName)
+    if isStealing then return end
+
+    if not Steal.Data[prompt] then
+        Steal.Data[prompt] = { hold = {}, trigger = {}, ready = true }
+        pcall(function()
+            if getconnections then
+                for _, c in ipairs(getconnections(prompt.PromptButtonHoldBegan)) do
+                    if c.Function then table.insert(Steal.Data[prompt].hold, c.Function) end
+                end
+                for _, c in ipairs(getconnections(prompt.Triggered)) do
+                    if c.Function then table.insert(Steal.Data[prompt].trigger, c.Function) end
+                end
+            end
+        end)
+    end
+
+    local data = Steal.Data[prompt]
+    if not data.ready then return end
+    data.ready = false
+    isStealing = true
+
+    updateProgressVisuals(0, "Cargando...")
+
+    local modeAtStart = currentMode
+    local pauseRatio = math.clamp(V2_STOP_PERCENT, 1, 99) / 100
+
+    task.spawn(function()
+        for _, f in ipairs(data.hold) do task.spawn(f) end
+
+        local startTime = tick()
+        local duration = Steal.StealDuration
+        local promptFired = false
+
+        -- MODO V1: SIN ESPERA (DIRECTO AL 100%)
+        if modeAtStart == "V1" then
+            while isStealing and Steal.AutoStealEnabled do
+                if not prompt.Parent or not prompt.Parent.Parent then break end
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > Steal.StealRadius then
+                    break
+                end
+
+                local progress = math.clamp((tick() - startTime) / duration, 0, 1)
+                updateProgressVisuals(progress, "Robando (V1)...")
+
+                if progress >= 1 and not promptFired then
+                    promptFired = true
+                    pcall(function()
+                        for _, f in ipairs(data.trigger) do task.spawn(f) end
+                        local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+                        if remote and podName then
+                            remote:FireServer(podName)
+                        end
+                        if prompt then
+                            prompt:Fire()
+                        end
+                    end)
+                    break
+                end
+                task.wait()
+            end
+
+            updateProgressVisuals(0, Steal.AutoStealEnabled and "Buscando objetivo..." or "Inactivo")
+            data.ready = true
+            isStealing = false
+            return
+        end
+
+        -- MODO V2: ESPERA EN V2_STOP_PERCENT% HASTA RANGO 9
+        local stopTime = duration * pauseRatio
+        local phase = 1
+        local phase2Started = false
+        local phase2StartTime = 0
+        local phase2Timeout = math.max(2.99 - stopTime - math.max(duration - stopTime, 0), 0.05)
+
+        while isStealing and Steal.AutoStealEnabled and phase == 1 do
+            local elapsed = tick() - startTime
+            if elapsed >= stopTime then
+                phase = 2
+                phase2Started = true
+                phase2StartTime = tick()
+                break
+            end
+            local progress = math.clamp(elapsed / duration, 0, pauseRatio)
+            updateProgressVisuals(progress, "Cargando...")
+            if not prompt.Parent or not prompt.Parent.Parent then break end
+            local char = LP.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > Steal.StealRadius then
+                break
+            end
+            task.wait()
+        end
+
+        if phase2Started then
+            updateProgressVisuals(pauseRatio, "Esperando rango (" .. autoGrabSetDelayRadius .. ")...")
+        end
+
+        while isStealing and Steal.AutoStealEnabled and phase == 2 do
+            if tick() - phase2StartTime >= phase2Timeout then
+                updateProgressVisuals(0, "Buscando objetivo...")
+                data.ready = true
+                isStealing = false
+                task.wait()
+                local newPrompt, newName = findNearestPrompt()
+                if newPrompt then executeSteal(newPrompt, newName) end
+                return
+            end
+
+            if not prompt.Parent or not prompt.Parent.Parent then
+                isStealing = false
+                updateProgressVisuals(0, "Buscando objetivo...")
+                data.ready = true
+                return
+            end
+
+            local char = LP.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local dist = (hrp.Position - prompt.Parent.Parent.Position).Magnitude
+                if dist <= autoGrabSetDelayRadius then
+                    phase = 3
+                    break
+                elseif dist > Steal.StealRadius then
+                    isStealing = false
+                    updateProgressVisuals(0, "Buscando objetivo...")
+                    data.ready = true
+                    return
+                end
+            end
+            task.wait()
+        end
+
+        if isStealing and Steal.AutoStealEnabled and phase == 3 then
+            local fillStart = tick()
+            local fillDuration = math.max(duration - stopTime, 0.05)
+            while true do
+                local fp = math.clamp((tick() - fillStart) / fillDuration, 0, 1)
+                local totalProgress = pauseRatio + fp * (1 - pauseRatio)
+                updateProgressVisuals(totalProgress, "Completando robo...")
+                if fp >= 1 and not promptFired then
+                    promptFired = true
+                    pcall(function()
+                        for _, f in ipairs(data.trigger) do task.spawn(f) end
+                        local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+                        if remote and podName then
+                            remote:FireServer(podName)
+                        end
+                        if prompt then
+                            prompt:Fire()
+                        end
+                    end)
+                    break
+                end
+                task.wait()
+            end
+        end
+
+        updateProgressVisuals(0, Steal.AutoStealEnabled and "Buscando objetivo..." or "Inactivo")
+        data.ready = true
+        isStealing = false
+    end)
+end
+
+local function startAutoSteal()
+    if Conns.autoSteal then return end
+    if statusLbl then statusLbl.Text = "Buscando objetivo..." end
+    Conns.autoSteal = RunService.Heartbeat:Connect(function()
+        if not Steal.AutoStealEnabled or isStealing then return end
+        local p, n = findNearestPrompt()
+        if p then executeSteal(p, n) end
+    end)
+end
+
+local function stopAutoSteal()
+    if Conns.autoSteal then
+        Conns.autoSteal:Disconnect()
+        Conns.autoSteal = nil
+    end
+    isStealing = false
+    if progressFill then
+        tween(progressFill, TweenInfo.new(0.25, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(0, 0, 1, 0) })
+    end
+    if progressKnob then
+        tween(progressKnob, TweenInfo.new(0.25, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0, 0, 0.5, 0) })
+    end
+    if progressPct then progressPct.Text = "0%" end
+    if statusLbl then statusLbl.Text = "Inactivo" end
+end
+
+local function setAutoStealEnabled(state)
+    Steal.AutoStealEnabled = state
+    if state then
+        startAutoSteal()
+    else
+        stopAutoSteal()
+    end
+    for _, fn in ipairs(syncCallbacks.stealToggle) do
+        fn(state)
+    end
+end
+
+local function setStealModeGlobal(mode, shouldSave)
+    currentMode = mode
+    if shouldSave then
+        Config.mode = mode
+        saveConfig()
+    end
+    for _, fn in ipairs(syncCallbacks.stealMode) do
+        fn(mode)
+    end
+end
+
+-- ============================================================
+-- INTRO ANIMADA (4 SEGUNDOS EXACTOS - "FLUX DUELS")
+-- ============================================================
+local function playIntro(gui, onComplete)
+    local completed = false
+    local function finishIntro()
+        if completed then return end
+        completed = true
+        if onComplete then onComplete() end
+    end
+
+    local overlay = Instance.new("Frame")
+    overlay.Name = "FluxIntroOverlay"
+    overlay.Size = UDim2.new(1, 0, 1, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(6, 4, 12)
+    overlay.BackgroundTransparency = 1
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 100
+    overlay.Parent = gui
+
+    local centerHolder = Instance.new("Frame")
+    centerHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+    centerHolder.Size = UDim2.new(0, 460, 0, 140)
+    centerHolder.Position = UDim2.new(0.5, 0, 0.5, 0)
+    centerHolder.BackgroundTransparency = 1
+    centerHolder.ZIndex = 101
+    centerHolder.Parent = overlay
+
+    local introScale = Instance.new("UIScale")
+    introScale.Scale = 0.8
+    introScale.Parent = centerHolder
+
+    local introTitle = Instance.new("TextLabel")
+    introTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+    introTitle.Size = UDim2.new(1, 0, 0, 64)
+    introTitle.Position = UDim2.new(0.5, 0, 0.38, 16)
+    introTitle.BackgroundTransparency = 1
+    introTitle.Text = "FLUX DUELS"
+    introTitle.TextColor3 = COLORS.TextMain
+    introTitle.TextTransparency = 1
+    introTitle.Font = Enum.Font.GothamBlack
+    introTitle.TextSize = 52
+    introTitle.ZIndex = 102
+    introTitle.Parent = centerHolder
+
+    local introGrad = Instance.new("UIGradient")
+    introGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.AccentBright),
+        ColorSequenceKeypoint.new(0.5, COLORS.TextMain),
+        ColorSequenceKeypoint.new(1, COLORS.Accent)
+    })
+    introGrad.Offset = Vector2.new(-0.6, 0)
+    introGrad.Parent = introTitle
+
+    local introTitleStroke = Instance.new("UIStroke")
+    introTitleStroke.Color = COLORS.Accent
+    introTitleStroke.Thickness = 2
+    introTitleStroke.Transparency = 1
+    introTitleStroke.Parent = introTitle
+
+    local accentLine = Instance.new("Frame")
+    accentLine.AnchorPoint = Vector2.new(0.5, 0.5)
+    accentLine.Size = UDim2.new(0, 0, 0, 3)
+    accentLine.Position = UDim2.new(0.5, 0, 0.64, 0)
+    accentLine.BackgroundColor3 = COLORS.AccentBright
+    accentLine.BackgroundTransparency = 1
+    accentLine.BorderSizePixel = 0
+    accentLine.ZIndex = 102
+    accentLine.Parent = centerHolder
+    Instance.new("UICorner", accentLine).CornerRadius = UDim.new(1, 0)
+
+    local lineGrad = Instance.new("UIGradient")
+    lineGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1),
+        NumberSequenceKeypoint.new(0.2, 0),
+        NumberSequenceKeypoint.new(0.8, 0),
+        NumberSequenceKeypoint.new(1, 1)
+    })
+    lineGrad.Parent = accentLine
+
+    local introSub = Instance.new("TextLabel")
+    introSub.AnchorPoint = Vector2.new(0.5, 0.5)
+    introSub.Size = UDim2.new(1, 0, 0, 22)
+    introSub.Position = UDim2.new(0.5, 0, 0.80, 8)
+    introSub.BackgroundTransparency = 1
+    introSub.Text = "C E N T R A L   H U B"
+    introSub.TextColor3 = COLORS.AccentBright
+    introSub.TextTransparency = 1
+    introSub.Font = Enum.Font.GothamBold
+    introSub.TextSize = 13
+    introSub.ZIndex = 102
+    introSub.Parent = centerHolder
+
+    task.delay(4.2, function()
+        finishIntro()
+        if overlay and overlay.Parent then
+            overlay:Destroy()
+        end
+    end)
+
+    task.spawn(function()
+        tween(overlay, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.42 })
+        tween(introScale, TweenInfo.new(0.75, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.0 })
+        tween(introTitle, TweenInfo.new(0.7, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            TextTransparency = 0,
+            Position = UDim2.new(0.5, 0, 0.38, 0)
+        })
+        tween(introTitleStroke, TweenInfo.new(0.7, Enum.EasingStyle.Quad), { Transparency = 0.45 })
+
+        task.wait(0.45)
+
+        tween(accentLine, TweenInfo.new(0.65, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {
+            Size = UDim2.new(0, 260, 0, 3),
+            BackgroundTransparency = 0
+        })
+        tween(introSub, TweenInfo.new(0.6, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            TextTransparency = 0.15,
+            Position = UDim2.new(0.5, 0, 0.80, 0)
+        })
+
+        tween(introGrad, TweenInfo.new(2.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+            Offset = Vector2.new(0.6, 0)
+        })
+
+        task.wait(2.75)
+
+        tween(introScale, TweenInfo.new(0.7, Enum.EasingStyle.Quart, Enum.EasingDirection.In), { Scale = 1.08 })
+        tween(introTitle, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { TextTransparency = 1 })
+        tween(introTitleStroke, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Transparency = 1 })
+        tween(introSub, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { TextTransparency = 1 })
+        tween(accentLine, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Size = UDim2.new(0, 0, 0, 3),
+            BackgroundTransparency = 1
+        })
+        tween(overlay, TweenInfo.new(0.75, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+
+        task.wait(0.45)
+        finishIntro()
+
+        task.wait(0.35)
+        if overlay and overlay.Parent then
+            overlay:Destroy()
+        end
+    end)
+end
+
+-- ============================================================
+-- HELPER: SWITCH ANIMADO PARA EL HUB
+-- ============================================================
+local function createSwitch(parent, initialState, onToggle)
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.new(0, 42, 0, 22)
+    track.BackgroundColor3 = initialState and COLORS.On or COLORS.Off
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.Parent = parent
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = initialState and COLORS.AccentBright or COLORS.AccentDark
+    stroke.Thickness = 1.2
+    stroke.Parent = track
+
+    local knob = Instance.new("Frame")
+    knob.AnchorPoint = Vector2.new(0, 0.5)
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = initialState and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+    knob.BackgroundColor3 = COLORS.TextMain
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local state = initialState
+
+    local function setVisual(newState)
+        state = newState
+        tween(track, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = state and COLORS.On or COLORS.Off
+        })
+        tween(stroke, TweenInfo.new(0.2), {
+            Color = state and COLORS.AccentBright or COLORS.AccentDark
+        })
+        tween(knob, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Position = state and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+        })
+    end
+
+    track.MouseButton1Click:Connect(function()
+        if onToggle then
+            onToggle(not state)
+        end
+    end)
+
+    return track, setVisual
+end
+
+-- ============================================================
+-- CREAR HUB CENTRAL + CÁPSULA FLOTANTE AUTO STEAL
+-- ============================================================
+local function createGUI()
+    local CoreGui = game:GetService("CoreGui")
+    for _, name in ipairs({"FluxDuelsHub", "FluxAutoSteal", "Unknown", "PingTrackerGUI"}) do
+        local old = CoreGui:FindFirstChild(name)
+        if old then old:Destroy() end
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FluxDuelsHub"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = CoreGui
+
+    local viewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local baseScale = math.clamp(viewport.X / 1200, 0.72, 0.92)
+    local hubBaseScale = math.clamp(viewport.X / 1150, 0.72, 1.0)
+
+    -- Variables de Keybinds
+    local hubKeyCode = keyNameToEnum(Config.hubKeybind, Enum.KeyCode.RightShift)
+    local antiBatKeyCode = keyNameToEnum(Config.antiBatKeybind, Enum.KeyCode.B)
+    local listeningFor = nil -- "hub" o "antibat"
+
+    -- ========================================================
+    -- PARTE A: VENTANA CENTRAL "FLUX HUB" (ABRIR / CERRAR)
+    -- ========================================================
+    local hubOpen = false
+    local hubTargetPos = Config.hubPos
+        and UDim2.new(Config.hubPos.xs, Config.hubPos.xo, Config.hubPos.ys, Config.hubPos.yo)
+        or UDim2.new(0.5, 0, 0.52, 0)
+
+    local hubFrame = Instance.new("Frame")
+    hubFrame.Name = "FluxHubWindow"
+    hubFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    hubFrame.Size = UDim2.new(0, 410, 0, 260)
+    hubFrame.Position = hubTargetPos
+    hubFrame.BackgroundColor3 = COLORS.Bg
+    hubFrame.BorderSizePixel = 0
+    hubFrame.Active = true
+    hubFrame.Visible = false
+    hubFrame.ZIndex = 20
+    hubFrame.Parent = gui
+
+    local hubScale = Instance.new("UIScale")
+    hubScale.Scale = 0.85
+    hubScale.Parent = hubFrame
+
+    Instance.new("UICorner", hubFrame).CornerRadius = UDim.new(0, 18)
+
+    local hubGrad = Instance.new("UIGradient")
+    hubGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 12, 36)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 7, 18))
+    })
+    hubGrad.Rotation = 135
+    hubGrad.Parent = hubFrame
+
+    local hubStroke = Instance.new("UIStroke")
+    hubStroke.Color = COLORS.Accent
+    hubStroke.Thickness = 1.8
+    hubStroke.Transparency = 0.2
+    hubStroke.Parent = hubFrame
+
+    -- Barra superior del Hub (arrastrable)
+    local hubTop = Instance.new("Frame")
+    hubTop.Name = "HubTopBar"
+    hubTop.Size = UDim2.new(1, 0, 0, 40)
+    hubTop.BackgroundTransparency = 1
+    hubTop.Parent = hubFrame
+
+    local hubTitle = Instance.new("TextLabel")
+    hubTitle.Size = UDim2.new(0, 180, 0, 20)
+    hubTitle.Position = UDim2.new(0, 16, 0, 6)
+    hubTitle.BackgroundTransparency = 1
+    hubTitle.Text = "FLUX DUELS HUB"
+    hubTitle.TextColor3 = COLORS.TextMain
+    hubTitle.Font = Enum.Font.GothamBlack
+    hubTitle.TextSize = 15
+    hubTitle.TextXAlignment = Enum.TextXAlignment.Left
+    hubTitle.Parent = hubTop
+
+    local hubTitleGrad = Instance.new("UIGradient")
+    hubTitleGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.TextMain),
+        ColorSequenceKeypoint.new(1, COLORS.AccentBright)
+    })
+    hubTitleGrad.Parent = hubTitle
+
+    local hubHint = Instance.new("TextLabel")
+    hubHint.Size = UDim2.new(0, 210, 0, 12)
+    hubHint.Position = UDim2.new(0, 16, 0, 25)
+    hubHint.BackgroundTransparency = 1
+    hubHint.Text = "Abrir/Cerrar: [" .. hubKeyCode.Name .. "]"
+    hubHint.TextColor3 = COLORS.TextMuted
+    hubHint.Font = Enum.Font.GothamMedium
+    hubHint.TextSize = 9
+    hubHint.TextXAlignment = Enum.TextXAlignment.Left
+    hubHint.Parent = hubTop
+
+    local hubCloseBtn = Instance.new("TextButton")
+    hubCloseBtn.AnchorPoint = Vector2.new(1, 0.5)
+    hubCloseBtn.Size = UDim2.new(0, 24, 0, 24)
+    hubCloseBtn.Position = UDim2.new(1, -12, 0.5, 0)
+    hubCloseBtn.BackgroundColor3 = COLORS.BgSecondary
+    hubCloseBtn.Text = "✕"
+    hubCloseBtn.TextColor3 = COLORS.AccentBright
+    hubCloseBtn.Font = Enum.Font.GothamBlack
+    hubCloseBtn.TextSize = 12
+    hubCloseBtn.AutoButtonColor = false
+    hubCloseBtn.Parent = hubTop
+    Instance.new("UICorner", hubCloseBtn).CornerRadius = UDim.new(1, 0)
+
+    local closeStroke = Instance.new("UIStroke")
+    closeStroke.Color = COLORS.AccentDark
+    closeStroke.Thickness = 1
+    closeStroke.Parent = hubCloseBtn
+
+    -- Divisor superior
+    local topDivider = Instance.new("Frame")
+    topDivider.Size = UDim2.new(1, -24, 0, 1)
+    topDivider.Position = UDim2.new(0, 12, 0, 41)
+    topDivider.BackgroundColor3 = COLORS.AccentDark
+    topDivider.BackgroundTransparency = 0.45
+    topDivider.BorderSizePixel = 0
+    topDivider.Parent = hubFrame
+
+    -- Barra de pestañas (Combat | Auto Steal | Ping | Ajustes)
+    local tabBar = Instance.new("Frame")
+    tabBar.Size = UDim2.new(1, -24, 0, 28)
+    tabBar.Position = UDim2.new(0, 12, 0, 48)
+    tabBar.BackgroundColor3 = COLORS.BgSecondary
+    tabBar.BorderSizePixel = 0
+    tabBar.Parent = hubFrame
+    Instance.new("UICorner", tabBar).CornerRadius = UDim.new(1, 0)
+
+    local tabBarStroke = Instance.new("UIStroke")
+    tabBarStroke.Color = COLORS.AccentDark
+    tabBarStroke.Thickness = 1
+    tabBarStroke.Parent = tabBar
+
+    local tabSlider = Instance.new("Frame")
+    tabSlider.Size = UDim2.new(0.25, -4, 1, -4)
+    tabSlider.Position = UDim2.new(0, 2, 0, 2)
+    tabSlider.BackgroundColor3 = COLORS.Accent
+    tabSlider.BorderSizePixel = 0
+    tabSlider.Parent = tabBar
+    Instance.new("UICorner", tabSlider).CornerRadius = UDim.new(1, 0)
+
+    local pagesHolder = Instance.new("Frame")
+    pagesHolder.Size = UDim2.new(1, -24, 1, -90)
+    pagesHolder.Position = UDim2.new(0, 12, 0, 82)
+    pagesHolder.BackgroundTransparency = 1
+    pagesHolder.ClipsDescendants = true
+    pagesHolder.Parent = hubFrame
+
+    local tabNames = {"Combat", "Auto Steal", "Ping", "Ajustes"}
+    local tabButtons = {}
+    local tabPages = {}
+
+    for i, tName in ipairs(tabNames) do
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0.25, 0, 1, 0)
+        btn.Position = UDim2.new((i - 1) * 0.25, 0, 0, 0)
+        btn.BackgroundTransparency = 1
+        btn.Text = tName
+        btn.TextColor3 = (i == 1) and COLORS.TextMain or COLORS.TextMuted
+        btn.Font = (i == 1) and Enum.Font.GothamBlack or Enum.Font.GothamBold
+        btn.TextSize = 10
+        btn.ZIndex = 2
+        btn.Parent = tabBar
+        tabButtons[i] = btn
+
+        local page = Instance.new("ScrollingFrame")
+        page.Name = tName .. "Page"
+        page.Size = UDim2.new(1, 0, 1, 0)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = COLORS.Accent
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = (i == 1)
+        page.Parent = pagesHolder
+
+        local layout = Instance.new("UIListLayout")
+        layout.Padding = UDim.new(0, 7)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = page
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 2)
+        pad.PaddingBottom = UDim.new(0, 4)
+        pad.PaddingLeft = UDim.new(0, 2)
+        pad.PaddingRight = UDim.new(0, 4)
+        pad.Parent = page
+
+        tabPages[i] = page
+    end
+
+    local function selectTab(index)
+        tween(tabSlider, TweenInfo.new(0.24, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            Position = UDim2.new((index - 1) * 0.25, 2, 0, 2)
+        })
+        for i, btn in ipairs(tabButtons) do
+            local active = (i == index)
+            btn.TextColor3 = active and COLORS.TextMain or COLORS.TextMuted
+            btn.Font = active and Enum.Font.GothamBlack or Enum.Font.GothamBold
+            tabPages[i].Visible = active
+        end
+    end
+
+    for i, btn in ipairs(tabButtons) do
+        btn.MouseButton1Click:Connect(function()
+            selectTab(i)
+        end)
+    end
+
+    -- Helper para crear tarjetas limpias en las pestañas del Hub
+    local function createCard(parent, titleText, subtitleText, height)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.new(1, 0, 0, height or 44)
+        card.BackgroundColor3 = COLORS.BgCard
+        card.BorderSizePixel = 0
+        card.Parent = parent
+        Instance.new("UICorner", card).CornerRadius = UDim.new(0, 12)
+
+        local st = Instance.new("UIStroke")
+        st.Color = COLORS.AccentDark
+        st.Thickness = 1
+        st.Transparency = 0.25
+        st.Parent = card
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0.62, 0, 0, 16)
+        lbl.Position = UDim2.new(0, 12, 0, subtitleText and 7 or 14)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = titleText
+        lbl.TextColor3 = COLORS.TextMain
+        lbl.Font = Enum.Font.GothamBlack
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = card
+
+        if subtitleText then
+            local sub = Instance.new("TextLabel")
+            sub.Size = UDim2.new(0.65, 0, 0, 12)
+            sub.Position = UDim2.new(0, 12, 0, 24)
+            sub.BackgroundTransparency = 1
+            sub.Text = subtitleText
+            sub.TextColor3 = COLORS.TextMuted
+            sub.Font = Enum.Font.GothamMedium
+            sub.TextSize = 9
+            sub.TextXAlignment = Enum.TextXAlignment.Left
+            sub.Parent = card
+        end
+
+        return card, st
+    end
+
+    local function createKeybindButton(parent, initialKeyName, bindId)
+        local btn = Instance.new("TextButton")
+        btn.AnchorPoint = Vector2.new(1, 0.5)
+        btn.Size = UDim2.new(0, 88, 0, 24)
+        btn.Position = UDim2.new(1, -10, 0.5, 0)
+        btn.BackgroundColor3 = COLORS.BgSecondary
+        btn.Text = "[" .. initialKeyName .. "]"
+        btn.TextColor3 = COLORS.AccentBright
+        btn.Font = Enum.Font.GothamBlack
+        btn.TextSize = 10
+        btn.AutoButtonColor = false
+        btn.Parent = parent
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+        local st = Instance.new("UIStroke")
+        st.Color = COLORS.AccentDark
+        st.Thickness = 1.2
+        st.Parent = btn
+
+        btn.MouseButton1Click:Connect(function()
+            listeningFor = bindId
+            btn.Text = "Pulsa tecla..."
+            tween(btn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.Accent, TextColor3 = COLORS.TextMain })
+            tween(st, TweenInfo.new(0.15), { Color = COLORS.AccentBright })
+        end)
+
+        return btn, st
+    end
+
+    -- ========================================================
+    -- PESTAÑA 1: COMBAT (ANTI-BAT + KEYBIND PC)
+    -- ========================================================
+    local combatPage = tabPages[1]
+
+    local antiBatCard, antiBatCardStroke = createCard(combatPage, "Anti-Bat", "Evita empuje de bate (velocidad aleatoria)", 46)
+    local antiBatSwitch, setAntiBatVisual = createSwitch(antiBatCard, antiBatEnabled, function(newState)
+        setAntiBatState(newState)
+    end)
+    antiBatSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    antiBatSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    local antiBatBindCard = createCard(combatPage, "Tecla Anti-Bat (PC)", "Pulsa para activar/desactivar rápido", 44)
+    local antiBatBindBtn, antiBatBindStroke = createKeybindButton(antiBatBindCard, antiBatKeyCode.Name, "antibat")
+
+    table.insert(syncCallbacks.antiBat, function(state)
+        setAntiBatVisual(state)
+        tween(antiBatCardStroke, TweenInfo.new(0.2), {
+            Color = state and COLORS.AccentBright or COLORS.AccentDark,
+            Transparency = state and 0.05 or 0.25
+        })
+    end)
+
+    -- ========================================================
+    -- PESTAÑA 2: AUTO STEAL (CONTROLES SINCRONIZADOS)
+    -- ========================================================
+    local stealPage = tabPages[2]
+
+    local stealCard = createCard(stealPage, "Auto Steal", "Radio: " .. Steal.StealRadius .. "  •  Rango final: " .. autoGrabSetDelayRadius, 44)
+    local hubStealSwitch, setHubStealVisual = createSwitch(stealCard, Steal.AutoStealEnabled, function(newState)
+        setAutoStealEnabled(newState)
+    end)
+    hubStealSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    hubStealSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    table.insert(syncCallbacks.stealToggle, function(state)
+        setHubStealVisual(state)
+    end)
+
+    local modeCard = createCard(stealPage, "Modo de Robo", "V1: Directo 100%  |  V2: Espera en %", 44)
+    local hubModeBox = Instance.new("Frame")
+    hubModeBox.AnchorPoint = Vector2.new(1, 0.5)
+    hubModeBox.Size = UDim2.new(0, 74, 0, 22)
+    hubModeBox.Position = UDim2.new(1, -10, 0.5, 0)
+    hubModeBox.BackgroundColor3 = COLORS.BgSecondary
+    hubModeBox.BorderSizePixel = 0
+    hubModeBox.Parent = modeCard
+    Instance.new("UICorner", hubModeBox).CornerRadius = UDim.new(1, 0)
+
+    local hubModeStroke = Instance.new("UIStroke")
+    hubModeStroke.Color = COLORS.AccentDark
+    hubModeStroke.Thickness = 1
+    hubModeStroke.Parent = hubModeBox
+
+    local hubModeSlider = Instance.new("Frame")
+    hubModeSlider.Size = UDim2.new(0.5, -3, 1, -4)
+    hubModeSlider.Position = (currentMode == "V1") and UDim2.new(0, 2, 0, 2) or UDim2.new(0.5, 1, 0, 2)
+    hubModeSlider.BackgroundColor3 = COLORS.Accent
+    hubModeSlider.BorderSizePixel = 0
+    hubModeSlider.Parent = hubModeBox
+    Instance.new("UICorner", hubModeSlider).CornerRadius = UDim.new(1, 0)
+
+    local hubV1 = Instance.new("TextButton")
+    hubV1.Size = UDim2.new(0.5, 0, 1, 0)
+    hubV1.BackgroundTransparency = 1
+    hubV1.Text = "V1"
+    hubV1.TextColor3 = COLORS.TextMuted
+    hubV1.Font = Enum.Font.GothamBold
+    hubV1.TextSize = 10
+    hubV1.ZIndex = 2
+    hubV1.Parent = hubModeBox
+
+    local hubV2 = Instance.new("TextButton")
+    hubV2.Size = UDim2.new(0.5, 0, 1, 0)
+    hubV2.Position = UDim2.new(0.5, 0, 0, 0)
+    hubV2.BackgroundTransparency = 1
+    hubV2.Text = "V2"
+    hubV2.TextColor3 = COLORS.TextMain
+    hubV2.Font = Enum.Font.GothamBlack
+    hubV2.TextSize = 10
+    hubV2.ZIndex = 2
+    hubV2.Parent = hubModeBox
+
+    hubV1.MouseButton1Click:Connect(function() setStealModeGlobal("V1", true) end)
+    hubV2.MouseButton1Click:Connect(function() setStealModeGlobal("V2", true) end)
+
+    local pctCard = createCard(stealPage, "Porcentaje espera (V2)", "Escribe solo el número (ej: 85)", 44)
+    local hubPctFrame = Instance.new("Frame")
+    hubPctFrame.AnchorPoint = Vector2.new(1, 0.5)
+    hubPctFrame.Size = UDim2.new(0, 56, 0, 24)
+    hubPctFrame.Position = UDim2.new(1, -10, 0.5, 0)
+    hubPctFrame.BackgroundColor3 = COLORS.BgSecondary
+    hubPctFrame.BorderSizePixel = 0
+    hubPctFrame.Parent = pctCard
+    Instance.new("UICorner", hubPctFrame).CornerRadius = UDim.new(0, 8)
+
+    local hubPctStroke = Instance.new("UIStroke")
+    hubPctStroke.Color = COLORS.Accent
+    hubPctStroke.Thickness = 1.2
+    hubPctStroke.Parent = hubPctFrame
+
+    local hubPctInput = Instance.new("TextBox")
+    hubPctInput.Size = UDim2.new(1, 0, 1, 0)
+    hubPctInput.BackgroundTransparency = 1
+    hubPctInput.Text = string.format("%d%%", V2_STOP_PERCENT)
+    hubPctInput.PlaceholderText = "85"
+    hubPctInput.TextColor3 = COLORS.TextMain
+    hubPctInput.PlaceholderColor3 = COLORS.TextMuted
+    hubPctInput.Font = Enum.Font.GothamBlack
+    hubPctInput.TextSize = 11
+    hubPctInput.ClearTextOnFocus = true
+    hubPctInput.Parent = hubPctFrame
+
+    hubPctInput:GetPropertyChangedSignal("Text"):Connect(function()
+        if hubPctInput:IsFocused() then
+            local clean = hubPctInput.Text:gsub("[^%d]", "")
+            if clean ~= "" then
+                setV2StopPercent(clean, false)
+            end
+        end
+    end)
+
+    hubPctInput.FocusLost:Connect(function()
+        setV2StopPercent(hubPctInput.Text, true)
+    end)
+
+    table.insert(syncCallbacks.v2Percent, function(val)
+        if not hubPctInput:IsFocused() then
+            hubPctInput.Text = string.format("%d%%", val)
+        end
+    end)
+
+    table.insert(syncCallbacks.stealMode, function(mode)
+        if mode == "V1" then
+            tween(hubModeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0, 2, 0, 2) })
+            hubV1.TextColor3 = COLORS.TextMain
+            hubV1.Font = Enum.Font.GothamBlack
+            hubV2.TextColor3 = COLORS.TextMuted
+            hubV2.Font = Enum.Font.GothamBold
+        else
+            tween(hubModeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0.5, 1, 0, 2) })
+            hubV2.TextColor3 = COLORS.TextMain
+            hubV2.Font = Enum.Font.GothamBlack
+            hubV1.TextColor3 = COLORS.TextMuted
+            hubV1.Font = Enum.Font.GothamBold
+        end
+    end)
+
+    -- ========================================================
+    -- PESTAÑA 3: PING TRACKER
+    -- ========================================================
+    local pingPage = tabPages[3]
+
+    local hubPingCard = createCard(pingPage, "Estado de Red", "Posición estimada en el servidor", 46)
+    local hubPingLiveLbl = Instance.new("TextLabel")
+    hubPingLiveLbl.AnchorPoint = Vector2.new(1, 0.5)
+    hubPingLiveLbl.Size = UDim2.new(0, 140, 0, 24)
+    hubPingLiveLbl.Position = UDim2.new(1, -12, 0.5, 0)
+    hubPingLiveLbl.BackgroundTransparency = 1
+    hubPingLiveLbl.Text = "-- ms | 0.0 st"
+    hubPingLiveLbl.TextColor3 = Color3.fromRGB(0, 255, 100)
+    hubPingLiveLbl.Font = Enum.Font.GothamBlack
+    hubPingLiveLbl.TextSize = 11
+    hubPingLiveLbl.TextXAlignment = Enum.TextXAlignment.Right
+    hubPingLiveLbl.Parent = hubPingCard
+
+    local mCard = createCard(pingPage, "Marcador de Servidor", "Bloque neón en tu posición real", 40)
+    local hubMarkerSwitch, setHubMarkerVis = createSwitch(mCard, pingEnabled, function(s)
+        pingEnabled = s
+        Config.pingEnabled = s
+        saveConfig()
+        updatePingVisualsState()
+    end)
+    hubMarkerSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    hubMarkerSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    local tCard = createCard(pingPage, "Estela (Rastro)", "Muestra el recorrido de retraso", 40)
+    local hubTrailSwitch, setHubTrailVis = createSwitch(tCard, showTrail, function(s)
+        showTrail = s
+        Config.showTrail = s
+        saveConfig()
+        updatePingVisualsState()
+    end)
+    hubTrailSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    hubTrailSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    local bCard = createCard(pingPage, "Texto 3D", "Etiqueta de ping sobre el marcador", 40)
+    local hubBillSwitch, setHubBillVis = createSwitch(bCard, showBillboard, function(s)
+        showBillboard = s
+        Config.showBillboard = s
+        saveConfig()
+        updatePingVisualsState()
+    end)
+    hubBillSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    hubBillSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    -- ========================================================
+    -- PESTAÑA 4: AJUSTES (KEYBIND DEL HUB + BARRA FLOTANTE)
+    -- ========================================================
+    local settingsPage = tabPages[4]
+
+    local hubKeyCard = createCard(settingsPage, "Tecla Abrir / Cerrar Hub", "Cambia la tecla a la que quieras", 44)
+    local hubBindBtn, hubBindStroke = createKeybindButton(hubKeyCard, hubKeyCode.Name, "hub")
+
+    local capsuleToggleCard = createCard(settingsPage, "Mini Barra Auto Steal", "Mostrar u ocultar la cápsula superior", 44)
+    local showCapsule = Config.showCapsule
+    local capSwitch, setCapSwitchVis = createSwitch(capsuleToggleCard, showCapsule, function(s)
+        showCapsule = s
+        Config.showCapsule = s
+        saveConfig()
+        for _, fn in ipairs(syncCallbacks.capsuleVis) do
+            fn(s)
+        end
+    end)
+    capSwitch.AnchorPoint = Vector2.new(1, 0.5)
+    capSwitch.Position = UDim2.new(1, -12, 0.5, 0)
+
+    createCard(settingsPage, "Auto Save Activo", "Tu configuración se guarda sola al instante", 40)
+
+    -- Sincronizar textos de keybinds
+    table.insert(syncCallbacks.keybinds, function()
+        hubHint.Text = "Abrir/Cerrar: [" .. hubKeyCode.Name .. "]"
+        hubBindBtn.Text = "[" .. hubKeyCode.Name .. "]"
+        tween(hubBindBtn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.BgSecondary, TextColor3 = COLORS.AccentBright })
+        tween(hubBindStroke, TweenInfo.new(0.15), { Color = COLORS.AccentDark })
+
+        antiBatBindBtn.Text = "[" .. antiBatKeyCode.Name .. "]"
+        tween(antiBatBindBtn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.BgSecondary, TextColor3 = COLORS.AccentBright })
+        tween(antiBatBindStroke, TweenInfo.new(0.15), { Color = COLORS.AccentDark })
+    end)
+
+    -- Función abrir / cerrar Hub con animación suave
+    local function setHubOpen(openState)
+        hubOpen = openState
+        if hubOpen then
+            hubFrame.Visible = true
+            hubScale.Scale = hubBaseScale * 0.85
+            tween(hubScale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = hubBaseScale })
+        else
+            tween(hubScale, TweenInfo.new(0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.In), { Scale = hubBaseScale * 0.85 })
+            task.delay(0.19, function()
+                if not hubOpen and hubFrame then
+                    hubFrame.Visible = false
+                end
+            end)
+        end
+    end
+
+    hubCloseBtn.MouseButton1Click:Connect(function()
+        setHubOpen(false)
+    end)
+
+    -- Arrastrar ventana del Hub desde la barra superior
+    local hubDragging = false
+    local hubDragStart, hubStartPos
+
+    hubTop.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            hubDragging = true
+            hubDragStart = input.Position
+            hubStartPos = hubFrame.Position
+        end
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if hubDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - hubDragStart
+            local newPos = UDim2.new(
+                hubStartPos.X.Scale, hubStartPos.X.Offset + delta.X,
+                hubStartPos.Y.Scale, hubStartPos.Y.Offset + delta.Y
+            )
+            tween(hubFrame, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = newPos })
+        end
+    end)
+
+    UIS.InputEnded:Connect(function(input)
+        if hubDragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            hubDragging = false
+            local p = hubFrame.Position
+            Config.hubPos = { xs = p.X.Scale, xo = p.X.Offset, ys = p.Y.Scale, yo = p.Y.Offset }
+            saveConfig()
+        end
+    end)
+
+    -- ========================================================
+    -- PARTE B: CÁPSULA FLOTANTE "FLUX AUTO STEAL" + PING + BOTÓN HUB
+    -- ========================================================
+    local targetPos = Config.pos
+        and UDim2.new(Config.pos.xs, Config.pos.xo, Config.pos.ys, Config.pos.yo)
+        or UDim2.new(0.5, 0, 0.12, 0)
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "FluxCapsule"
+    mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    mainFrame.Size = UDim2.new(0, 338, 0, 56)
+    mainFrame.Position = UDim2.new(targetPos.X.Scale, targetPos.X.Offset, -0.08, 0)
+    mainFrame.BackgroundColor3 = COLORS.Bg
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.Visible = false
+    mainFrame.ZIndex = 10
+    mainFrame.Parent = gui
+
+    local uiScale = Instance.new("UIScale")
+    uiScale.Scale = 0.01
+    uiScale.Parent = mainFrame
+
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(1, 0)
+
+    local mainGrad = Instance.new("UIGradient")
+    mainGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 12, 38)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(11, 7, 20)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 12, 38))
+    })
+    mainGrad.Parent = mainFrame
+
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Color = COLORS.Accent
+    mainStroke.Thickness = 1.8
+    mainStroke.Transparency = 0.25
+    mainStroke.Parent = mainFrame
+
+    table.insert(syncCallbacks.capsuleVis, function(vis)
+        mainFrame.Visible = vis
+    end)
+
+    -- Botón Circular ON / OFF
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+    toggleBtn.Size = UDim2.new(0, 40, 0, 40)
+    toggleBtn.Position = UDim2.new(0, 28, 0.5, 0)
+    toggleBtn.BackgroundColor3 = COLORS.Off
+    toggleBtn.Text = "OFF"
+    toggleBtn.TextColor3 = COLORS.TextMuted
+    toggleBtn.Font = Enum.Font.GothamBlack
+    toggleBtn.TextSize = 11
+    toggleBtn.AutoButtonColor = false
+    toggleBtn.Parent = mainFrame
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(1, 0)
+
+    local toggleStroke = Instance.new("UIStroke")
+    toggleStroke.Color = COLORS.AccentDark
+    toggleStroke.Thickness = 1.8
+    toggleStroke.Parent = toggleBtn
+
+    local statusDot = Instance.new("Frame")
+    statusDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    statusDot.Size = UDim2.new(0, 7, 0, 7)
+    statusDot.Position = UDim2.new(0.84, 0, 0.16, 0)
+    statusDot.BackgroundColor3 = COLORS.TextMuted
+    statusDot.BorderSizePixel = 0
+    statusDot.ZIndex = 3
+    statusDot.Parent = toggleBtn
+    Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
+
+    local dotStroke = Instance.new("UIStroke")
+    dotStroke.Color = COLORS.Bg
+    dotStroke.Thickness = 1.5
+    dotStroke.Parent = statusDot
+
+    -- Zona central de la cápsula
+    local centerArea = Instance.new("Frame")
+    centerArea.Size = UDim2.new(0, 232, 0, 44)
+    centerArea.Position = UDim2.new(0, 56, 0, 6)
+    centerArea.BackgroundTransparency = 1
+    centerArea.Parent = mainFrame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0, 100, 0, 16)
+    title.BackgroundTransparency = 1
+    title.Text = "FLUX AUTO STEAL"
+    title.TextColor3 = COLORS.TextMain
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 10
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = centerArea
+
+    local titleGrad = Instance.new("UIGradient")
+    titleGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.TextMain),
+        ColorSequenceKeypoint.new(1, COLORS.AccentBright)
+    })
+    titleGrad.Parent = title
+
+    local radBadge = Instance.new("Frame")
+    radBadge.Size = UDim2.new(0, 32, 0, 15)
+    radBadge.Position = UDim2.new(0, 103, 0, 1)
+    radBadge.BackgroundColor3 = COLORS.BgSecondary
+    radBadge.BorderSizePixel = 0
+    radBadge.Parent = centerArea
+    Instance.new("UICorner", radBadge).CornerRadius = UDim.new(1, 0)
+
+    local radStroke = Instance.new("UIStroke")
+    radStroke.Color = COLORS.AccentDark
+    radStroke.Thickness = 1
+    radStroke.Parent = radBadge
+
+    local progressRadLbl = Instance.new("TextLabel")
+    progressRadLbl.Size = UDim2.new(1, 0, 1, 0)
+    progressRadLbl.BackgroundTransparency = 1
+    progressRadLbl.Text = string.format("R:%d", Steal.StealRadius)
+    progressRadLbl.TextColor3 = COLORS.AccentBright
+    progressRadLbl.Font = Enum.Font.GothamBlack
+    progressRadLbl.TextSize = 9
+    progressRadLbl.Parent = radBadge
+
+    local modeBox = Instance.new("Frame")
+    modeBox.Size = UDim2.new(0, 50, 0, 15)
+    modeBox.Position = UDim2.new(0, 139, 0, 1)
+    modeBox.BackgroundColor3 = COLORS.BgSecondary
+    modeBox.BorderSizePixel = 0
+    modeBox.Parent = centerArea
+    Instance.new("UICorner", modeBox).CornerRadius = UDim.new(1, 0)
+
+    local modeStroke = Instance.new("UIStroke")
+    modeStroke.Color = COLORS.AccentDark
+    modeStroke.Thickness = 1
+    modeStroke.Parent = modeBox
+
+    local modeSlider = Instance.new("Frame")
+    modeSlider.Size = UDim2.new(0.5, -2, 1, -3)
+    modeSlider.Position = UDim2.new(0.5, 1, 0, 1.5)
+    modeSlider.BackgroundColor3 = COLORS.Accent
+    modeSlider.BorderSizePixel = 0
+    modeSlider.Parent = modeBox
+    Instance.new("UICorner", modeSlider).CornerRadius = UDim.new(1, 0)
+
+    local v1Btn = Instance.new("TextButton")
+    v1Btn.Size = UDim2.new(0.5, 0, 1, 0)
+    v1Btn.BackgroundTransparency = 1
+    v1Btn.Text = "V1"
+    v1Btn.TextColor3 = COLORS.TextMuted
+    v1Btn.Font = Enum.Font.GothamBold
+    v1Btn.TextSize = 9
+    v1Btn.ZIndex = 2
+    v1Btn.Parent = modeBox
+
+    local v2Btn = Instance.new("TextButton")
+    v2Btn.Size = UDim2.new(0.5, 0, 1, 0)
+    v2Btn.Position = UDim2.new(0.5, 0, 0, 0)
+    v2Btn.BackgroundTransparency = 1
+    v2Btn.Text = "V2"
+    v2Btn.TextColor3 = COLORS.TextMain
+    v2Btn.Font = Enum.Font.GothamBlack
+    v2Btn.TextSize = 9
+    v2Btn.ZIndex = 2
+    v2Btn.Parent = modeBox
+
+    v1Btn.MouseButton1Click:Connect(function() setStealModeGlobal("V1", true) end)
+    v2Btn.MouseButton1Click:Connect(function() setStealModeGlobal("V2", true) end)
+
+    -- Caja % editable en cápsula
+    local v2PctFrame = Instance.new("Frame")
+    v2PctFrame.Size = UDim2.new(0, 38, 0, 15)
+    v2PctFrame.AnchorPoint = Vector2.new(1, 0)
+    v2PctFrame.Position = UDim2.new(1, 0, 0, 1)
+    v2PctFrame.BackgroundColor3 = COLORS.BgSecondary
+    v2PctFrame.BorderSizePixel = 0
+    v2PctFrame.Parent = centerArea
+    Instance.new("UICorner", v2PctFrame).CornerRadius = UDim.new(1, 0)
+
+    local v2PctStroke = Instance.new("UIStroke")
+    v2PctStroke.Color = COLORS.Accent
+    v2PctStroke.Thickness = 1
+    v2PctStroke.Parent = v2PctFrame
+
+    local v2PctInput = Instance.new("TextBox")
+    v2PctInput.Size = UDim2.new(1, 0, 1, 0)
+    v2PctInput.BackgroundTransparency = 1
+    v2PctInput.Text = string.format("%d%%", V2_STOP_PERCENT)
+    v2PctInput.PlaceholderText = "85"
+    v2PctInput.TextColor3 = COLORS.TextMain
+    v2PctInput.PlaceholderColor3 = COLORS.TextMuted
+    v2PctInput.Font = Enum.Font.GothamBlack
+    v2PctInput.TextSize = 9
+    v2PctInput.ClearTextOnFocus = true
+    v2PctInput.Parent = v2PctFrame
+
+    v2PctInput.Focused:Connect(function()
+        tween(v2PctStroke, TweenInfo.new(0.15), { Color = COLORS.AccentBright })
+    end)
+
+    v2PctInput:GetPropertyChangedSignal("Text"):Connect(function()
+        if v2PctInput:IsFocused() then
+            local clean = v2PctInput.Text:gsub("[^%d]", "")
+            if clean ~= "" then
+                setV2StopPercent(clean, false)
+            end
+        end
+    end)
+
+    v2PctInput.FocusLost:Connect(function()
+        setV2StopPercent(v2PctInput.Text, true)
+        tween(v2PctStroke, TweenInfo.new(0.15), {
+            Color = (currentMode == "V2") and COLORS.Accent or COLORS.AccentDark
+        })
+    end)
+
+    table.insert(syncCallbacks.v2Percent, function(val)
+        if not v2PctInput:IsFocused() then
+            v2PctInput.Text = string.format("%d%%", val)
+        end
+    end)
+
+    statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(0.75, 0, 0, 12)
+    statusLbl.Position = UDim2.new(0, 1, 0, 19)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = "Inactivo"
+    statusLbl.TextColor3 = COLORS.TextMuted
+    statusLbl.Font = Enum.Font.GothamMedium
+    statusLbl.TextSize = 9
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.Parent = centerArea
+
+    progressPct = Instance.new("TextLabel")
+    progressPct.Size = UDim2.new(0.25, 0, 0, 12)
+    progressPct.Position = UDim2.new(0.75, 0, 0, 19)
+    progressPct.BackgroundTransparency = 1
+    progressPct.Text = "0%"
+    progressPct.TextColor3 = COLORS.TextMain
+    progressPct.Font = Enum.Font.GothamBlack
+    progressPct.TextSize = 9
+    progressPct.TextXAlignment = Enum.TextXAlignment.Right
+    progressPct.Parent = centerArea
+
+    local barBg = Instance.new("Frame")
+    barBg.Size = UDim2.new(1, 0, 0, 7)
+    barBg.Position = UDim2.new(0, 0, 0, 34)
+    barBg.BackgroundColor3 = COLORS.BgSecondary
+    barBg.BorderSizePixel = 0
+    barBg.Parent = centerArea
+    Instance.new("UICorner", barBg).CornerRadius = UDim.new(1, 0)
+
+    local barStroke = Instance.new("UIStroke")
+    barStroke.Color = COLORS.AccentDark
+    barStroke.Thickness = 1
+    barStroke.Parent = barBg
+
+    progressFill = Instance.new("Frame")
+    progressFill.Size = UDim2.new(0, 0, 1, 0)
+    progressFill.BackgroundColor3 = COLORS.Accent
+    progressFill.BorderSizePixel = 0
+    progressFill.Parent = barBg
+    Instance.new("UICorner", progressFill).CornerRadius = UDim.new(1, 0)
+
+    local fillGrad = Instance.new("UIGradient")
+    fillGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COLORS.AccentDark),
+        ColorSequenceKeypoint.new(0.55, COLORS.Accent),
+        ColorSequenceKeypoint.new(1, COLORS.AccentBright)
+    })
+    fillGrad.Parent = progressFill
+
+    progressKnob = Instance.new("Frame")
+    progressKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+    progressKnob.Size = UDim2.new(0, 10, 0, 10)
+    progressKnob.Position = UDim2.new(0, 0, 0.5, 0)
+    progressKnob.BackgroundColor3 = COLORS.TextMain
+    progressKnob.BorderSizePixel = 0
+    progressKnob.ZIndex = 4
+    progressKnob.Parent = barBg
+    Instance.new("UICorner", progressKnob).CornerRadius = UDim.new(1, 0)
+
+    local knobStroke = Instance.new("UIStroke")
+    knobStroke.Color = COLORS.Accent
+    knobStroke.Thickness = 1.6
+    knobStroke.Parent = progressKnob
+
+    -- Candado en extremo derecho
+    local isLocked = Config.isLocked
+
+    local lockBtn = Instance.new("TextButton")
+    lockBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+    lockBtn.Size = UDim2.new(0, 32, 0, 32)
+    lockBtn.Position = UDim2.new(0, 310, 0.5, 0)
+    lockBtn.BackgroundColor3 = isLocked and COLORS.BgSecondary or COLORS.Accent
+    lockBtn.Text = isLocked and "🔒" or "🔓"
+    lockBtn.TextColor3 = COLORS.AccentBright
+    lockBtn.Font = Enum.Font.GothamBlack
+    lockBtn.TextSize = 14
+    lockBtn.AutoButtonColor = false
+    lockBtn.Parent = mainFrame
+    Instance.new("UICorner", lockBtn).CornerRadius = UDim.new(1, 0)
+
+    local lockStroke = Instance.new("UIStroke")
+    lockStroke.Color = isLocked and COLORS.AccentDark or COLORS.AccentBright
+    lockStroke.Thickness = 1.4
+    lockStroke.Parent = lockBtn
+
+    -- Pestaña inferior: [Ping ▾] + [HUB]
+    local pingExpanded = false
+
+    local pingTabBtn = Instance.new("TextButton")
+    pingTabBtn.AnchorPoint = Vector2.new(1, 0)
+    pingTabBtn.Size = UDim2.new(0, 72, 0, 15)
+    pingTabBtn.Position = UDim2.new(0.5, -2, 1, 2)
+    pingTabBtn.BackgroundColor3 = COLORS.Bg
+    pingTabBtn.Text = "-- ms ▾"
+    pingTabBtn.TextColor3 = Color3.fromRGB(0, 255, 100)
+    pingTabBtn.Font = Enum.Font.GothamBlack
+    pingTabBtn.TextSize = 9
+    pingTabBtn.AutoButtonColor = false
+    pingTabBtn.ZIndex = 6
+    pingTabBtn.Parent = mainFrame
+    Instance.new("UICorner", pingTabBtn).CornerRadius = UDim.new(1, 0)
+
+    local pingTabStroke = Instance.new("UIStroke")
+    pingTabStroke.Color = COLORS.AccentDark
+    pingTabStroke.Thickness = 1.2
+    pingTabStroke.Parent = pingTabBtn
+
+    local openHubTabBtn = Instance.new("TextButton")
+    openHubTabBtn.AnchorPoint = Vector2.new(0, 0)
+    openHubTabBtn.Size = UDim2.new(0, 56, 0, 15)
+    openHubTabBtn.Position = UDim2.new(0.5, 2, 1, 2)
+    openHubTabBtn.BackgroundColor3 = COLORS.Bg
+    openHubTabBtn.Text = "HUB ✦"
+    openHubTabBtn.TextColor3 = COLORS.AccentBright
+    openHubTabBtn.Font = Enum.Font.GothamBlack
+    openHubTabBtn.TextSize = 9
+    openHubTabBtn.AutoButtonColor = false
+    openHubTabBtn.ZIndex = 6
+    openHubTabBtn.Parent = mainFrame
+    Instance.new("UICorner", openHubTabBtn).CornerRadius = UDim.new(1, 0)
+
+    local openHubTabStroke = Instance.new("UIStroke")
+    openHubTabStroke.Color = COLORS.Accent
+    openHubTabStroke.Thickness = 1.2
+    openHubTabStroke.Parent = openHubTabBtn
+
+    openHubTabBtn.MouseButton1Click:Connect(function()
+        setHubOpen(not hubOpen)
+    end)
+
+    -- Panel desplegable Ping Tracker
+    local pingDrawer = Instance.new("Frame")
+    pingDrawer.AnchorPoint = Vector2.new(0.5, 0)
+    pingDrawer.Size = UDim2.new(0, 276, 0, 0)
+    pingDrawer.Position = UDim2.new(0.5, 0, 1, 19)
+    pingDrawer.BackgroundColor3 = COLORS.Bg
+    pingDrawer.BorderSizePixel = 0
+    pingDrawer.ClipsDescendants = true
+    pingDrawer.Visible = false
+    pingDrawer.ZIndex = 5
+    pingDrawer.Parent = mainFrame
+    Instance.new("UICorner", pingDrawer).CornerRadius = UDim.new(0, 14)
+
+    local drawerStroke = Instance.new("UIStroke")
+    drawerStroke.Color = COLORS.Accent
+    drawerStroke.Thickness = 1.4
+    drawerStroke.Transparency = 0.35
+    drawerStroke.Parent = pingDrawer
+
+    local pingStatsRow = Instance.new("Frame")
+    pingStatsRow.Size = UDim2.new(1, -16, 0, 22)
+    pingStatsRow.Position = UDim2.new(0, 8, 0, 7)
+    pingStatsRow.BackgroundColor3 = COLORS.BgSecondary
+    pingStatsRow.BorderSizePixel = 0
+    pingStatsRow.Parent = pingDrawer
+    Instance.new("UICorner", pingStatsRow).CornerRadius = UDim.new(1, 0)
+
+    local pingStatsLbl = Instance.new("TextLabel")
+    pingStatsLbl.Size = UDim2.new(1, -12, 1, 0)
+    pingStatsLbl.Position = UDim2.new(0, 6, 0, 0)
+    pingStatsLbl.BackgroundTransparency = 1
+    pingStatsLbl.Text = "Ping: -- ms  •  0.0 studs  •  Estable"
+    pingStatsLbl.TextColor3 = Color3.fromRGB(0, 255, 100)
+    pingStatsLbl.Font = Enum.Font.GothamBold
+    pingStatsLbl.TextSize = 9
+    pingStatsLbl.Parent = pingStatsRow
+
+    local pingBtnsRow = Instance.new("Frame")
+    pingBtnsRow.Size = UDim2.new(1, -16, 0, 22)
+    pingBtnsRow.Position = UDim2.new(0, 8, 0, 34)
+    pingBtnsRow.BackgroundTransparency = 1
+    pingBtnsRow.Parent = pingDrawer
+
+    local pingBtnsLayout = Instance.new("UIListLayout")
+    pingBtnsLayout.FillDirection = Enum.FillDirection.Horizontal
+    pingBtnsLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    pingBtnsLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+    pingBtnsLayout.Padding = UDim.new(0, 6)
+    pingBtnsLayout.Parent = pingBtnsRow
+
+    local function makePingToggle(label, initial)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 82, 1, 0)
+        btn.BackgroundColor3 = initial and COLORS.On or COLORS.Off
+        btn.Text = label .. (initial and ": ON" or ": OFF")
+        btn.TextColor3 = initial and COLORS.TextMain or COLORS.TextMuted
+        btn.Font = Enum.Font.GothamBlack
+        btn.TextSize = 9
+        btn.AutoButtonColor = false
+        btn.Parent = pingBtnsRow
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+
+        local st = Instance.new("UIStroke")
+        st.Color = initial and COLORS.AccentBright or COLORS.AccentDark
+        st.Thickness = 1
+        st.Parent = btn
+
+        return btn, st
+    end
+
+    local markerBtn, markerStroke = makePingToggle("Marcador", pingEnabled)
+    local trailBtn, trailStroke = makePingToggle("Estela", showTrail)
+    local billBtn, billStroke = makePingToggle("Texto 3D", showBillboard)
+
+    local function stylePingToggle(btn, stroke, label, state)
+        btn.Text = label .. (state and ": ON" or ": OFF")
+        tween(btn, TweenInfo.new(0.18), {
+            BackgroundColor3 = state and COLORS.On or COLORS.Off,
+            TextColor3 = state and COLORS.TextMain or COLORS.TextMuted
+        })
+        tween(stroke, TweenInfo.new(0.18), {
+            Color = state and COLORS.AccentBright or COLORS.AccentDark
+        })
+    end
+
+    table.insert(syncCallbacks.pingToggles, function()
+        stylePingToggle(markerBtn, markerStroke, "Marcador", pingEnabled)
+        stylePingToggle(trailBtn, trailStroke, "Estela", showTrail)
+        stylePingToggle(billBtn, billStroke, "Texto 3D", showBillboard)
+        setHubMarkerVis(pingEnabled)
+        setHubTrailVis(showTrail)
+        setHubBillVis(showBillboard)
+    end)
+
+    markerBtn.MouseButton1Click:Connect(function()
+        pingEnabled = not pingEnabled
+        Config.pingEnabled = pingEnabled
+        saveConfig()
+        updatePingVisualsState()
+    end)
+
+    trailBtn.MouseButton1Click:Connect(function()
+        showTrail = not showTrail
+        Config.showTrail = showTrail
+        saveConfig()
+        updatePingVisualsState()
+    end)
+
+    billBtn.MouseButton1Click:Connect(function()
+        showBillboard = not showBillboard
+        Config.showBillboard = showBillboard
+        saveConfig()
+        updatePingVisualsState()
+    end)
+
+    pingTabBtn.MouseButton1Click:Connect(function()
+        pingExpanded = not pingExpanded
+        if pingExpanded then
+            pingDrawer.Visible = true
+            tween(pingDrawer, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = UDim2.new(0, 276, 0, 64) })
+            tween(pingTabStroke, TweenInfo.new(0.2), { Color = COLORS.AccentBright })
+        else
+            tween(pingDrawer, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.In), { Size = UDim2.new(0, 276, 0, 0) })
+            tween(pingTabStroke, TweenInfo.new(0.2), { Color = COLORS.AccentDark })
+            task.delay(0.23, function()
+                if not pingExpanded and pingDrawer then
+                    pingDrawer.Visible = false
+                end
+            end)
+        end
+    end)
+
+    -- Sincronización visual de cápsula (Toggle ON/OFF y Modo V1/V2)
+    table.insert(syncCallbacks.stealToggle, function(state)
+        if state then
+            toggleBtn.Text = "ON"
+            tween(toggleBtn, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, 42, 0, 42),
+                BackgroundColor3 = COLORS.On,
+                TextColor3 = COLORS.TextMain
+            })
+            tween(toggleStroke, TweenInfo.new(0.25), { Color = COLORS.AccentBright })
+            tween(mainStroke, TweenInfo.new(0.25), { Color = COLORS.AccentBright, Transparency = 0.05 })
+            tween(statusDot, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.Success })
+        else
+            toggleBtn.Text = "OFF"
+            tween(toggleBtn, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, 40, 0, 40),
+                BackgroundColor3 = COLORS.Off,
+                TextColor3 = COLORS.TextMuted
+            })
+            tween(toggleStroke, TweenInfo.new(0.25), { Color = COLORS.AccentDark })
+            tween(mainStroke, TweenInfo.new(0.25), { Color = COLORS.Accent, Transparency = 0.35 })
+            tween(statusDot, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.TextMuted })
+        end
+    end)
+
+    table.insert(syncCallbacks.stealMode, function(mode)
+        if mode == "V1" then
+            tween(modeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0, 1.5, 0, 1.5) })
+            v1Btn.TextColor3 = COLORS.TextMain
+            v1Btn.Font = Enum.Font.GothamBlack
+            v2Btn.TextColor3 = COLORS.TextMuted
+            v2Btn.Font = Enum.Font.GothamBold
+            tween(v2PctFrame, TweenInfo.new(0.2), { BackgroundTransparency = 0.55 })
+            tween(v2PctStroke, TweenInfo.new(0.2), { Color = COLORS.AccentDark, Transparency = 0.5 })
+            v2PctInput.TextColor3 = COLORS.TextMuted
+        else
+            tween(modeSlider, TweenInfo.new(0.22, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Position = UDim2.new(0.5, 1, 0, 1.5) })
+            v2Btn.TextColor3 = COLORS.TextMain
+            v2Btn.Font = Enum.Font.GothamBlack
+            v1Btn.TextColor3 = COLORS.TextMuted
+            v1Btn.Font = Enum.Font.GothamBold
+            tween(v2PctFrame, TweenInfo.new(0.2), { BackgroundTransparency = 0 })
+            tween(v2PctStroke, TweenInfo.new(0.2), { Color = COLORS.Accent, Transparency = 0 })
+            v2PctInput.TextColor3 = COLORS.TextMain
+        end
+    end)
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        setAutoStealEnabled(not Steal.AutoStealEnabled)
+    end)
+
+    -- Candado y arrastre de la cápsula
+    local dragging = false
+    local dragStart, startPos
+
+    lockBtn.MouseButton1Click:Connect(function()
+        isLocked = not isLocked
+        Config.isLocked = isLocked
+        saveConfig()
+        lockBtn.Text = isLocked and "🔒" or "🔓"
+        tween(lockBtn, TweenInfo.new(0.2), {
+            BackgroundColor3 = isLocked and COLORS.BgSecondary or COLORS.Accent
+        })
+        tween(lockStroke, TweenInfo.new(0.2), {
+            Color = isLocked and COLORS.AccentDark or COLORS.AccentBright
+        })
+    end)
+
+    mainFrame.InputBegan:Connect(function(input)
+        if isLocked then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = mainFrame.Position
+        end
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            local newPos = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+            tween(mainFrame, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = newPos })
+        end
+    end)
+
+    UIS.InputEnded:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            local p = mainFrame.Position
+            Config.pos = { xs = p.X.Scale, xo = p.X.Offset, ys = p.Y.Scale, yo = p.Y.Offset }
+            saveConfig()
+        end
+    end)
+
+    -- ========================================================
+    -- GESTOR DE KEYBINDS EN PC (HUB Y ANTI-BAT)
+    -- ========================================================
+    UIS.InputBegan:Connect(function(input, gameProcessed)
+        if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+        if input.KeyCode == Enum.KeyCode.Unknown then return end
+
+        -- Si estamos configurando una tecla nueva
+        if listeningFor then
+            if input.KeyCode ~= Enum.KeyCode.Escape then
+                if listeningFor == "hub" then
+                    hubKeyCode = input.KeyCode
+                    Config.hubKeybind = input.KeyCode.Name
+                elseif listeningFor == "antibat" then
+                    antiBatKeyCode = input.KeyCode
+                    Config.antiBatKeybind = input.KeyCode.Name
+                end
+                saveConfig()
+            end
+            listeningFor = nil
+            for _, fn in ipairs(syncCallbacks.keybinds) do
+                fn()
+            end
+            return
+        end
+
+        if gameProcessed or UIS:GetFocusedTextBox() then return end
+
+        if input.KeyCode == hubKeyCode then
+            setHubOpen(not hubOpen)
+        elseif input.KeyCode == antiBatKeyCode then
+            setAntiBatState(not antiBatEnabled)
+        end
+    end)
+
+    -- ========================================================
+    -- BUCLE PING TRACKER
+    -- ========================================================
+    if Conns.pingTracker then
+        Conns.pingTracker:Disconnect()
+    end
+    Conns.pingTracker = RunService.RenderStepped:Connect(function()
+        local char = LP.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        if not currentTrail or currentTrail.Parent ~= hrp then
+            setupTrail(hrp)
+        end
+
+        local now = os.clock()
+        local pingMs = getPingMs()
+        local delaySec = math.clamp(pingMs / 1000, 0.05, 3)
+
+        table.insert(pingHistory, { t = now, pos = hrp.Position })
+        while #pingHistory > 1 and (now - pingHistory[1].t) > 3.5 do
+            table.remove(pingHistory, 1)
+        end
+
+        local targetTime = now - delaySec
+        local serverPos = hrp.Position
+        for i = #pingHistory, 1, -1 do
+            if pingHistory[i].t <= targetTime then
+                serverPos = pingHistory[i].pos
+                break
+            end
+        end
+
+        local dist = (hrp.Position - serverPos).Magnitude
+
+        local color, status
+        if pingMs < 100 and dist < 20 then
+            color = Color3.fromRGB(0, 255, 100)
+            status = "Estable"
+        elseif pingMs < 220 and dist < 35 then
+            color = Color3.fromRGB(255, 200, 0)
+            status = "Retraso medio"
+        else
+            color = Color3.fromRGB(255, 55, 55)
+            status = "Peligro de tirón"
+        end
+
+        local arrow = pingExpanded and "▴" or "▾"
+        pingTabBtn.Text = string.format("%d ms %s", math.floor(pingMs), arrow)
+        pingTabBtn.TextColor3 = color
+
+        pingStatsLbl.Text = string.format("Ping: %d ms  •  %.1f studs  •  %s", math.floor(pingMs), dist, status)
+        pingStatsLbl.TextColor3 = color
+
+        hubPingLiveLbl.Text = string.format("%d ms | %.1f st", math.floor(pingMs), dist)
+        hubPingLiveLbl.TextColor3 = color
+
+        if pingEnabled then
+            marker.CFrame = CFrame.new(serverPos)
+            marker.Color = color
+            billLabel.Text = string.format("%d ms | %.0f studs", math.floor(pingMs), dist)
+
+            if currentTrail then
+                currentTrail.Lifetime = delaySec
+                currentTrail.Color = ColorSequence.new(color)
+                currentTrail.Enabled = showTrail
+            end
+        end
+    end)
+
+    -- Estado inicial sincronizado
+    setAutoStealEnabled(false)
+    setStealModeGlobal(currentMode, false)
+    updatePingVisualsState()
+    for _, fn in ipairs(syncCallbacks.keybinds) do fn() end
+
+    -- Intro de 4s y entrada dinámica
+    playIntro(gui, function()
+        if showCapsule then
+            mainFrame.Visible = true
+            uiScale.Scale = 0.55
+            tween(mainFrame, TweenInfo.new(0.65, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Position = targetPos })
+            tween(uiScale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = baseScale })
+        end
+        setHubOpen(true)
+    end)
+end
+
+-- ============================================================
+-- INICIAR
+-- ============================================================
+createGUI()
+print("🚀 FLUX DUELS HUB | AUTO STEAL + ANTI-BAT + PING TRACKER CARGADO")
