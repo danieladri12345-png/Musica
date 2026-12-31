@@ -26,7 +26,8 @@ local Config = {
     isLocked = true,
     showHelpCombo = true,
     showHelpNine = true,
-    showHelpUnp = true,
+    -- La desconexión requiere elegir "Salida auto." en Ajustes.
+    antiLogger = {enabled = true, mode = 1, autoExit = false},
     hubKeybind = "RightShift",
     antiBatKeybind = "B",
     musicMuteKeybind = "M",
@@ -62,7 +63,12 @@ local function loadConfig()
                 if type(decoded.isLocked) == "boolean" then Config.isLocked = decoded.isLocked end
                 if type(decoded.showHelpCombo) == "boolean" then Config.showHelpCombo = decoded.showHelpCombo end
                 if type(decoded.showHelpNine) == "boolean" then Config.showHelpNine = decoded.showHelpNine end
-                if type(decoded.showHelpUnp) == "boolean" then Config.showHelpUnp = decoded.showHelpUnp end
+                local al = decoded.antiLogger
+                if type(al) == "table" then
+                    if type(al.enabled) == "boolean" then Config.antiLogger.enabled = al.enabled end
+                    if type(al.autoExit) == "boolean" then Config.antiLogger.autoExit = al.autoExit end
+                    if al.mode == 1 or al.mode == 2 or al.mode == 3 then Config.antiLogger.mode = al.mode end
+                end
                 if type(decoded.hubKeybind) == "string" and keyNameToEnum(decoded.hubKeybind, nil) then
                     Config.hubKeybind = decoded.hubKeybind
                 end
@@ -81,11 +87,11 @@ local function loadConfig()
 end
 
 local function saveConfig()
-    pcall(function()
-        if writefile then
-            writefile(CONFIG_FILE, HS:JSONEncode(Config))
-        end
+    if type(writefile) ~= "function" then return false end
+    local ok, result = pcall(function()
+        return writefile(CONFIG_FILE, HS:JSONEncode(Config))
     end)
+    return ok and result ~= false
 end
 
 loadConfig()
@@ -301,35 +307,6 @@ local function setNineDuelsEnabled(state)
     if onNineDuelsChanged then onNineDuelsChanged(nineDuelsActive) end
     if nineDuelsActive then
         executeNineDuels()
-    end
-end
-
--- ============================================================
--- MÓDULO UNP DNS (CARGA BAJO DEMANDA)
--- ============================================================
-local unpDnsLoaded = false
-local unpDnsActive = false
-local onUnpDnsChanged = nil
-
-local function executeUnpDns()
-    unpDnsLoaded = true
-    unpDnsActive = true
-    if onUnpDnsChanged then onUnpDnsChanged(true) end
-    task.spawn(function()
-        local ok, err = pcall(function()
-            loadstring(game:HttpGet("https://raw.githubusercontent.com/danieladri12345-png/discord-bot/main/Unp_Dns%20LIMPIO.txt"))()
-        end)
-        if not ok then
-            warn("[Unp Dns] Error al ejecutar: " .. tostring(err))
-        end
-    end)
-end
-
-local function setUnpDnsEnabled(state)
-    unpDnsActive = state == true
-    if onUnpDnsChanged then onUnpDnsChanged(unpDnsActive) end
-    if unpDnsActive then
-        executeUnpDns()
     end
 end
 
@@ -15587,6 +15564,842 @@ local function createSwitch(parent, initialState, onToggle)
 end
 
 -- ============================================================
+-- EXØTIC ANTI-LOGGER V8 • Ajustes de FLUX
+-- Solo señales locales. No revierte intercambios ni garantiza detectar envíos ocultos.
+-- ============================================================
+local function mountAntiLogger(ui, page, bar, addOptionRow)
+    local player = LP
+    local row, border, status = addOptionRow(page, "Anti-logger  ·  EXØTIC", "Iniciando…", 116)
+    row.Name = "AntiLogger"
+    row.LayoutOrder = -1
+    status.Name = "Estado"
+    status.Size = UDim2.new(1, -158, 0, 14)
+    status.TextTruncate = Enum.TextTruncate.AtEnd
+    local host = ui.Parent
+    local root = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 5)
+    if not root or not host or ui.Parent ~= host then
+        row.Size = UDim2.new(1, 0, 0, 44)
+        status.Text = "Monitor no disponible"
+        return
+    end
+
+    local modes = {"Envío + estado", "Solo estado", "Solo envío"}
+    local prefs = Config.antiLogger
+    local sessionKey = "FluxAntiLoggerSession1"
+    local cached = root:GetAttribute(sessionKey)
+    if type(cached) == "string" then
+        local m, e, a = cached:match("^([123])([01])([01])$")
+        if m then prefs.mode, prefs.enabled, prefs.autoExit = tonumber(m), e == "1", a == "1" end
+    end
+    local mode, enabled, autoExit = prefs.mode, prefs.enabled, prefs.autoExit
+    local stopped, leaving, failed = false, false, false
+    local phase, source, seen = "unknown", "", false
+    local brief, alarmSerial = false, 0
+    local amber, red = Color3.fromRGB(255, 202, 118), Color3.fromRGB(255, 116, 145)
+
+    local function mounted()
+        return not stopped and ui.Parent == host and row.Parent == page and root.Parent == player
+    end
+    local function active()
+        return enabled and not leaving and mounted()
+    end
+
+    local function label(parent, name, x, y, w, h, size, color, font)
+        local l = Instance.new("TextLabel")
+        l.Name = name
+        l.Size = UDim2.new(0, w, 0, h)
+        l.Position = UDim2.new(0, x, 0, y)
+        l.BackgroundTransparency = 1
+        l.Text = ""
+        l.TextColor3 = color
+        l.Font = font or Enum.Font.GothamBold
+        l.TextSize = size
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.TextTruncate = Enum.TextTruncate.AtEnd
+        l.ZIndex = parent.ZIndex + 1
+        l.Parent = parent
+        return l
+    end
+
+    -- Entre OPCIONES y el ping, visible también con el menú plegado.
+    local mini = label(bar, "EstadoAntiLogger", 106, 0, 124, 26, 10, COLORS.TextMuted)
+    mini.TextXAlignment = Enum.TextXAlignment.Center
+    local hint = label(row, "Detalle", 12, 92, 244, 18, 10, COLORS.TextMuted, Enum.Font.GothamMedium)
+    local storage = label(row, "Guardado", 0, 92, 90, 18, 10, COLORS.TextMuted)
+    storage.Position = UDim2.new(1, -102, 0, 92)
+    storage.TextXAlignment = Enum.TextXAlignment.Right
+    storage.Text = (cached or type(writefile) ~= "function") and "Solo sesión" or "Ajustes locales"
+
+    local function button(name, x, y, w, h)
+        local b = Instance.new("TextButton")
+        b.Name = name
+        b.Size = UDim2.new(0, w, 0, h)
+        b.Position = UDim2.new(0, x, 0, y)
+        b.BackgroundColor3 = COLORS.BgSecondary
+        b.BorderSizePixel = 0
+        b.Text = ""
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.TextColor3 = COLORS.AccentBright
+        b.AutoButtonColor = false
+        b.Active = true
+        b.ZIndex = 41
+        b.Parent = row
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 9)
+        local edge = Instance.new("UIStroke")
+        edge.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        edge.Color = COLORS.AccentDark
+        edge.Thickness = 1.2
+        edge.Parent = b
+        return b, edge
+    end
+    local function choice(name, caption, x)
+        local b, edge = button(name, x, 44, 165, 44)
+        label(b, "Titulo", 10, 5, 120, 13, 10, COLORS.TextMuted).Text = caption
+        local value = label(b, "Valor", 10, 19, 132, 20, 12, COLORS.TextMain, Enum.Font.GothamBlack)
+        label(b, "Cambiar", 144, 0, 17, 44, 18, COLORS.AccentBright).Text = "›"
+        return b, value, edge
+    end
+    local modeBtn, modeText = choice("Modo", "Modo", 10)
+    local actionBtn, actionText, actionEdge = choice("Accion", "Acción", 183)
+    local test = button("Prueba", 0, 6, 69, 32)
+    test.Position = UDim2.new(1, -136, 0, 6)
+    test.Text = "Prueba"
+
+    local function save()
+        prefs.mode, prefs.enabled, prefs.autoExit = mode, enabled, autoExit
+        local cache = string.format("%d%d%d", mode, enabled and 1 or 0, autoExit and 1 or 0)
+        local sessionOK = pcall(function() root:SetAttribute(sessionKey, cache) end)
+        local saved = saveConfig()
+        if saved and type(readfile) == "function" and type(isfile) == "function" then
+            local ok, current = pcall(function() return HS:JSONDecode(readfile(CONFIG_FILE)).antiLogger end)
+            saved = ok and type(current) == "table" and current.mode == mode
+                and current.enabled == enabled and current.autoExit == autoExit
+        else
+            saved = false
+        end
+        if not mounted() then return end
+        if saved then pcall(function() root:SetAttribute(sessionKey, nil) end) end
+        storage.Text = saved and "Guardado" or (sessionOK and "Solo sesión" or "Sin guardar")
+        storage.TextColor3 = saved and COLORS.Success or amber
+    end
+
+    local testing, testResult = false, nil
+    local function paint()
+        if not mounted() then return end
+        local caption, detail, color = "SIN SEÑAL", "Sin dato local", amber
+        if not enabled then
+            caption, detail, color = "OFF", "En pausa", COLORS.TextMuted
+        elseif failed then
+            caption, detail, color = "ERROR", "Falló la salida", red
+        elseif leaving then
+            caption, detail, color = "SALIENDO", "Trade detectado", red
+        elseif phase == "active" then
+            caption, detail, color = "EN TRADE", source, red
+        elseif brief then
+            caption, detail, color = "ENVÍO", "Solicitud detectada", amber
+        elseif phase == "waiting" then
+            caption, detail = "SOLICITUD", source
+        elseif seen then
+            caption, detail = "TRADE VISTO", "Sesión anterior"
+        elseif phase == "idle" then
+            caption, detail, color = "INACTIVO", source, COLORS.Success
+        elseif source ~= "" then
+            detail = "Sin confirmar"
+        end
+        mini.Text = "AL · " .. caption
+        mini.TextColor3 = color
+        status.Text = caption .. (detail ~= "" and " · " .. detail or "")
+        status.TextColor3 = color
+        border.Color = (failed or leaving or phase == "active") and red
+            or (enabled and COLORS.AccentBright or COLORS.AccentDark)
+        modeText.Text = modes[mode]
+        actionText.Text = autoExit and "Salida auto." or "Solo aviso"
+        actionText.TextColor3 = autoExit and amber or COLORS.AccentBright
+        actionEdge.Color = autoExit and amber or COLORS.AccentDark
+        if failed then
+            hint.Text = "Sal manualmente y revisa tus intercambios"
+        elseif testing then
+            hint.Text = testResult or "Simulando 6 casos sin enviar nada…"
+        elseif phase == "active" and not autoExit and mode ~= 3 then
+            hint.Text = "Si eliges salida auto. ahora, te desconectarás"
+        elseif not enabled then
+            hint.Text = "Activa el interruptor para vigilar los trades"
+        elseif autoExit then
+            hint.Text = ({"Salir al enviar o entrar en un trade", "Salir al entrar en un trade", "Salir al enviar una solicitud"})[mode]
+        else
+            hint.Text = ({"Avisar al enviar o entrar en un trade", "Avisar al entrar en un trade", "Avisar al enviar una solicitud"})[mode]
+        end
+    end
+
+    local function clearBrief()
+        alarmSerial = alarmSerial + 1
+        brief = false
+    end
+    local function react(reason, inSession)
+        if not active() or (inSession and mode == 3) or (not inSession and mode == 2) then return end
+        if not autoExit then
+            if not inSession then
+                clearBrief()
+                local current = alarmSerial
+                brief = true
+                task.delay(3, function()
+                    if current == alarmSerial and mounted() then brief = false paint() end
+                end)
+            end
+            paint()
+            return
+        end
+        leaving = true
+        paint()
+        local event = inSession and "Estado de trade activo" or "Posible envío de trade"
+        local ok = pcall(function()
+            player:Kick("EXØTIC • " .. event .. ". " .. reason .. ". Revisa tus intercambios.")
+        end)
+        if not ok then
+            leaving, failed = false, true
+            paint()
+        end
+    end
+    local function leave(reason) react(reason, false) end
+    local function checkCurrent()
+        paint()
+        if phase == "active" then react(source, true) end
+    end
+    local function onPhase(nextPhase, detail)
+        if not active() then return end
+        local entered = nextPhase == "active" and phase ~= "active"
+        phase, source = nextPhase, detail
+        if entered then
+            seen = true
+            clearBrief()
+        end
+        paint()
+        if entered then react(detail, true) end
+    end
+
+    local function key(s)
+        if type(s) ~= "string" or #s > 200 then return "" end
+        return (s:lower():gsub("<[^>]+>", ""):gsub("ó","o"):gsub("Ó","o"):gsub("í","i"):gsub("Í","i"):gsub("[^a-z0-9]", ""))
+    end
+
+    local explicit = {
+        sendtrade = true, sendtraderequest = true, sendtradeinvite = true,
+        sendtradeinvitation = true, requesttrade = true, enviartrade = true,
+        enviarintercambio = true, enviarsolicituddeintercambio = true,
+        enviarsolicituddetrade = true, invitaraintercambiar = true,
+    }
+    local inList = {
+        send = true, sendbutton = true, buttonsend = true, enviar = true,
+        invite = true, invitar = true, sendrequest = true, enviarsolicitud = true,
+        trade = true, intercambiar = true,
+    }
+    local sent = {
+        sent = true, invited = true, requestsent = true, invitesent = true,
+        tradesent = true, traderequestsent = true, tradeinvitesent = true,
+        enviado = true, enviada = true, solicitudenviada = true,
+        invitacionenviada = true, tradeenviado = true,
+        solicituddeintercambioenviada = true, solicituddetradeenviada = true,
+    }
+    local otherAction = {
+        accept=true, aceptar=true, decline=true, rechazar=true, reject=true,
+        cancel=true, cancelar=true, ready=true, listo=true, confirm=true,
+        confirmar=true, offer=true, oferta=true, search=true, buscar=true,
+        cancelrequest=true, cancelarsolicitud=true, canceltrade=true, cancelarintercambio=true,
+        accepttrade=true, declinetrade=true, aceptarintercambio=true, rechazarintercambio=true,
+    }
+
+    -- La acción no depende del destinatario. Al clasificar los contenedores
+    -- se omite el nombre de la fila, que puede coincidir con una palabra del menú.
+    local rows = {list = true, players = true, playerlist = true, jugadores = true}
+    local function noticeName(name)
+        return name:find("notif", 1, true) or name:find("toast", 1, true)
+            or name:find("notice", 1, true) or name:find("aviso", 1, true)
+            or name:find("alert", 1, true)
+    end
+
+    -- Clasifica por separado los botones, la lista de jugadores y los avisos.
+    -- Ningún botón de una notificación cuenta como una pulsación de envío.
+    local function context(obj)
+        local ownName = key(obj.Name)
+        if ownName:find("incoming",1,true) or ownName:find("received",1,true)
+            or ownName:find("recibid",1,true) or ownName:find("entrante",1,true)
+            or ownName:find("template",1,true) or ownName:find("history",1,true)
+            or ownName:find("historial",1,true) or ownName:find("plantilla",1,true) then return false, false, false end
+        local list, trades, players, notice = false, false, false, false
+        local ancestor = obj.Parent
+        while ancestor and ancestor ~= root do
+            if ancestor == ui then return false, false, false end
+            local inRow = ancestor.Parent and rows[key(ancestor.Parent.Name)]
+            local name = inRow and "" or key(ancestor.Name)
+            if name:find("chat", 1, true) or name:find("duel", 1, true)
+                or name:find("history", 1, true) or name:find("historial", 1, true)
+                or name:find("incoming", 1, true) or name:find("received", 1, true)
+                or name:find("recibid", 1, true) or name:find("entrante", 1, true)
+                or name:find("inbox", 1, true) or name:find("template", 1, true)
+                or name:find("plantilla", 1, true) or name:find("example", 1, true)
+                or name:find("tutorial", 1, true) or name:find("settings", 1, true)
+                or name:find("ajustes", 1, true) then return false, false, false end
+            if noticeName(name) then notice = true end
+            if name == "tradeplayerlist" or name == "tradeplayerslist" then list = true end
+            if name:find("trade", 1, true) or name:find("trading", 1, true)
+                or name:find("intercambio", 1, true) then trades = true end
+            if name == "players" or name == "playerlist" or name == "jugadores" then
+                players = true
+            end
+            ancestor = ancestor.Parent
+        end
+        if ancestor ~= root then return false, false, false end
+        if noticeName(ownName) then notice = true end
+        return not notice, not notice and (list or (trades and players)),
+            notice or trades or list, notice
+    end
+
+    local function isButton(obj)
+        return obj and (obj:IsA("TextButton") or obj:IsA("ImageButton"))
+    end
+
+    local function looksLikeSend(obj)
+        local allowed, playerList = context(obj)
+        if not allowed then return false end
+        local name = key(obj.Name)
+        local text = obj:IsA("TextButton") and key(obj.Text) or ""
+        if text == "" and playerList then
+            local caption = obj:FindFirstChildWhichIsA("TextLabel")
+            if caption then text = key(caption.Text) end
+        end
+        if otherAction[name] or otherAction[text] or sent[name] or sent[text] then return false end
+        if text:find("cancel",1,true) or text:find("accept",1,true) or text:find("aceptar",1,true)
+            or text:find("decline",1,true) or text:find("rechazar",1,true) then return false end
+        if explicit[name] or explicit[text] then return true end
+        return playerList and (inList[name] or inList[text])
+    end
+
+    -- Frases de ejemplo en español e inglés. Deben coincidir con el mensaje
+    -- completo. No basta con encontrar «enviada» o el nombre de otro jugador.
+    local es = {
+        ["solicitud de intercambio enviada"] = true,
+        ["intercambio enviado"] = true,
+        ["has enviado una invitación de intercambio"] = true,
+        ["has enviado un intercambio"] = true,
+        ["solicitud de trade enviada"] = true,
+        ["invitación de intercambio enviada"] = true,
+        ["has enviado una solicitud de intercambio"] = true,
+        ["has enviado una solicitud de trade"] = true,
+        ["enviaste una solicitud de intercambio"] = true,
+        ["enviaste una solicitud de trade"] = true,
+    }
+    local en = {
+        ["trade request sent"] = true,
+        ["trade invite sent"] = true,
+        ["trade request successfully sent"] = true,
+        ["you sent a trade invite"] = true,
+        ["you have sent a trade invite"] = true,
+        ["trade invitation sent"] = true,
+        ["you sent a trade request"] = true,
+        ["you have sent a trade request"] = true,
+        ["sent a trade request"] = true,
+    }
+    local function outgoing(text)
+        if type(text) ~= "string" or #text < 16 or #text > 320 then return false end
+        local msg = text:lower():gsub("Ó", "ó"):gsub("<[^>]+>", "")
+        msg = msg:gsub("%s+", " "):gsub("^%s+", ""):gsub("^¡%s*", ""):gsub("[!%.%s]+$", "")
+        if es[msg] or en[msg] then return true, false end
+        local prefix, who = msg:match("^(.+) a (@?[%w_]+)$")
+        if not prefix or not es[prefix] then
+            prefix, who = msg:match("^(.+) to (@?[%w_]+)$")
+            if not prefix or not en[prefix] then return false end
+        end
+        if who == "you" or who == "ti" or who == "me" or who == "mí" then return false end
+        local n = #who - (who:sub(1,1) == "@" and 1 or 0)
+        return n >= 1 and n <= 20, true
+    end
+
+    local function sendControl(obj)
+        local b = obj
+        while b and b ~= root and not isButton(b) do b = b.Parent end
+        if not b or b == root then return false end
+        local allowed, playerList = context(b)
+        local name = key(b.Name)
+        return allowed and playerList and (inList[name] or explicit[name])
+    end
+
+    -- Señales de envío heredadas. Se filtran por separado del estado de la sesión.
+
+    local flags = {
+        traderequestsent=true, tradeinvitesent=true, hasoutgoingtrade=true,
+        hasoutgoingtraderequest=true, sendingtraderequest=true, outgoingtradeactive=true,
+        solicituddeintercambioenviada=true, tradeenviado=true,
+    }
+    local targets = {
+        outgoingtradetarget=true, outgoingtradetargetid=true, outgoingtraderequest=true,
+        outgoingtradeuserid=true, pendingoutgoingtrade=true, traderequestsentto=true,
+        tradeinvitesentto=true, enviadotradea=true,
+    }
+    local states = {
+        traderequeststate=true, traderequeststatus=true, tradeinvitestatus=true,
+        tradestatus=true, tradestate=true, estadointercambio=true,
+    }
+    local groups = {trade=true, trades=true, trading=true, tradestate=true, traderequests=true,
+        tradedata=true, intercambios=true}
+    local function kindOf(name, inTrade)
+        local k = key(name)
+        if flags[k] or (inTrade and (k == "requestsent" or k == "invitesent")) then return "flag" end
+        if targets[k] or (inTrade and (k == "outgoingtargetid" or k == "outgoingrequest")) then return "target" end
+        if states[k] or (inTrade and (k == "requeststate" or k == "requeststatus")) then return "state" end
+    end
+
+    local function isOutgoing(kind, v)
+        if not kind or v == nil then return false end
+        if kind == "state" then
+            local k = key(v)
+            return sent[k] == true or k == "outgoing" or k == "outgoingpending"
+                or k == "requestsending" or k == "solicitudsaliente"
+        end
+        if type(v) == "boolean" then return v end
+        if type(v) == "number" then return v > 0 and (kind == "target" or v == 1) end
+        if kind == "target" and typeof(v) == "Instance" then return v:IsA("Player") and v ~= player end
+        if type(v) ~= "string" then return false end
+        if kind == "target" and v:match("^%d+$") then return tonumber(v) > 0 end
+        if kind == "target" and v:match("^@[%w_]+$") and #v <= 21 then return true end
+        local k = key(v)
+        return k == "true" or k == "1" or k == "outgoing" or sent[k] == true
+    end
+
+    local function newSignal(kind, old, current)
+        return isOutgoing(kind, current) and (not isOutgoing(kind, old)
+            or (kind == "target" and old ~= current))
+    end
+
+    -- Los nombres de estos campos son ejemplos, no una API específica de un juego.
+    -- Solo se consideran fuentes del jugador local, su personaje y su Humanoid.
+    local flagKeys = {
+        intrade=true, isintrade=true, intrading=true, istrading=true, trading=true,
+        isintrading=true, tradingactive=true, activetrade=true, tradeactive=true,
+        istradeactive=true, tradeinprogress=true, istradeinprogress=true,
+        intradesession=true, tradesessionactive=true, isintradesession=true,
+        entrade=true, enintercambio=true, intercambioactivo=true, intercambiando=true,
+    }
+    local statusKeys = {
+        tradestatus=true, tradestate=true, tradephase=true, tradingstate=true,
+        tradingstatus=true, tradesessionstate=true, tradesessionstatus=true,
+        estadotrade=true, estadodeintercambio=true, estadointercambio=true,
+    }
+    local genericKeys = {
+        state=true, status=true, estado=true, playerstate=true, playerstatus=true,
+        activity=true, currentstate=true, currentactivity=true, characterstate=true,
+    }
+    local partnerKeys = {tradingwith=true, currenttradepartner=true, activetradepartner=true,
+        tradingwithuserid=true, currenttradepartnerid=true}
+    local dataFolders = {data=true, playerdata=true, states=true, status=true,
+        state=true, flags=true, attributes=true, values=true, datos=true, estados=true}
+    local phaseWords = {
+        intrade=true, trading=true, tradingsession=true, intrading=true, tradesessionactive=true,
+        intradesession=true, tradeactive=true, activetrade=true, tradeinprogress=true,
+        entrade=true, enintercambio=true, intercambiando=true, intercambioactivo=true,
+    }
+    local waitingWords = {
+        pending=true, incoming=true, received=true, requested=true, requestreceived=true,
+        incomingrequest=true, invitereceived=true, waiting=true, outgoing=true,
+        pendingrequest=true, invited=true, solicitudpendiente=true, pendiente=true,
+        solicitudrecibida=true, recibida=true, entrante=true,
+    }
+    local idleWords = {
+        idle=true, inactive=true, notrading=true, nottrading=true, notintrade=true,
+        declined=true, cancelled=true, canceled=true, rejected=true, complete=true,
+        completed=true, closed=true, ended=true, expired=true, finished=true, none=true,
+        ["false"]=true, ["0"]=true, inactivo=true, cancelado=true, finalizado=true,
+    }
+    local function sessionKind(name, inside)
+        local k = key(name)
+        if flagKeys[k] or (inside and (k == "insession" or k == "sessionactive")) then return "flag" end
+        if statusKeys[k] or (inside and (k == "state" or k == "status" or k == "phase" or k == "estado")) then
+            return "status"
+        end
+        if partnerKeys[k] then return "partner" end
+        if genericKeys[k] then return "generic" end
+    end
+
+    local function classify(kind,v)
+        if not kind or v == nil then return nil end
+        if kind == "partner" then
+            -- Ni el destinatario de una solicitud ni una invitación son un compañero activo.
+            if typeof(v) == "Instance" and v:IsA("Player") and v ~= player then return "active" end
+            if type(v) == "number" and v > 0 and v ~= player.UserId then return "active" end
+            if type(v) == "string" and v:match("^%d+$") and #v <= 16 then
+                local id=tonumber(v)
+                if id > 0 and id ~= player.UserId then return "active" end
+            end
+            return nil
+        end
+        local k = key(v)
+        -- Un estado genérico debe mencionar el intercambio explícitamente.
+        if phaseWords[k] then return "active" end
+        if kind == "generic" then return nil end
+        if kind == "status" and type(v) == "boolean" then return v and "active" or "idle" end
+        if kind == "flag" then
+            if v == true or v == 1 or k == "true" or k == "1" then return "active" end
+            if v == false or v == 0 then return "idle" end
+        end
+        if k == "active" or k == "inprogress" or k == "enprogreso" or k == "activo" then return "active" end
+        if idleWords[k] then return "idle" end
+        if waitingWords[k] or sent[k] then return "waiting" end
+        return "unknown"
+    end
+
+    -- Agrega fuentes independientes. Una bandera en falso no oculta otra en verdadero.
+    -- Cada cambio o eliminación vuelve a calcular el estado sin sondear por fotograma.
+    local ranks = {idle=1, unknown=2, waiting=3, active=4}
+    local tagNames = {"InTrade","IsInTrade","Trading","IsTrading","TradeActive","TradeInProgress","EnTrade","EnIntercambio"}
+    local function watchData(subject, report, publish, full)
+        local alive, building = true, true
+        local sources, owners, tagConnections = {}, {}, {}
+        local lastPhase, lastDetail
+        local function refresh()
+            if not alive or building then return end
+            local code, detail, rank = "unknown", "", 0
+            for _, entry in pairs(sources) do
+                local r = ranks[entry.phase]
+                if r > rank or (r == rank and entry.detail < detail) then
+                    code, detail, rank = entry.phase, entry.detail, r
+                end
+            end
+            if lastPhase ~= code or lastDetail ~= detail then
+                lastPhase, lastDetail = code, detail
+                publish(code, detail)
+            end
+        end
+        local function put(slot, code, detail)
+            if not alive then return end
+            local prev = sources[slot]
+            if not code and not prev then return end
+            if prev and prev.phase == code and prev.detail == detail then return end
+            sources[slot] = code and {phase=code, detail=detail} or nil
+            refresh()
+        end
+        local function short(place, name)
+            -- Solo muestra el nombre del campo, nunca el valor o el destinatario.
+            local label = key(name)
+            if name:match("^[%w_]+$") then label = name end
+            if #label > 15 then label = label:sub(1,14) .. "…" end
+            return place .. " · " .. label
+        end
+        local function attach(holder,inside,place,depth,fresh,main)
+            local dead, entries, children, tagged = false, {}, {}, {}
+            local function signal(name)
+                local outbound = kindOf(name,inside)
+                local session = sessionKind(name,inside)
+                if not (outbound or session) then return nil end
+                return {out=outbound, phase=session, label=short(place,name)}
+            end
+            local function set(entry,value,isInitial)
+                local old = entry.value
+                entry.value = value
+                put(entry,classify(entry.phase,value),entry.label)
+                if not isInitial and newSignal(entry.out,old,value) then
+                    report("Señal de envío en " .. entry.label)
+                end
+            end
+            local function attribute(name,initial)
+                if dead or not alive then return end
+                local field = entries[name] or signal(name)
+                if not field then return end
+                local v=holder:GetAttribute(name)
+                entries[name] = v ~= nil and field or nil
+                set(field,v,initial)
+            end
+            local attr=holder.AttributeChanged:Connect(function(name) attribute(name,false) end)
+            for name in pairs(holder:GetAttributes()) do attribute(name,not fresh) end
+
+            -- Solo etiquetas presentes en el jugador propio, su personaje o su Humanoid.
+            if full and main then
+                local function tagChange(name,has)
+                    if dead or not alive then return end
+                    local slot = tagged[name] or {}
+                    tagged[name] = has and slot or nil
+                    put(slot,has and "active" or nil,short(place,name))
+                end
+                owners[holder]=tagChange
+                for _,name in ipairs(tagNames) do
+                    if holder:HasTag(name) then tagChange(name,true) end
+                end
+            end
+            local function add(obj,new)
+                if dead or not alive or children[obj] or obj.Parent ~= holder then return end
+                if place == "PJ" and main and obj:IsA("Humanoid") then
+                    children[obj]=attach(obj,false,"Hum",0,new,true)
+                    return
+                end
+                if depth < 3 and obj:IsA("Folder") then
+                    local k=key(obj.Name)
+                    if groups[k] or dataFolders[k] then
+                        children[obj]=attach(obj,inside or groups[k] == true,place,depth+1,new,false)
+                    end
+                    return
+                end
+                if not obj:IsA("ValueBase") then return end
+                local entry=signal(obj.Name)
+                -- Puede replicarse el objeto antes de asignarle su nombre definitivo.
+                if not entry and obj.Name ~= obj.ClassName then return end
+                local live, original=true, obj.Name
+                local c=obj.Changed:Connect(function(v)
+                    if not live or dead or not alive or not entry or obj.Parent ~= holder or obj.Name ~= original then return end
+                    set(entry,v,false)
+                end)
+                local rename=obj:GetPropertyChangedSignal("Name"):Connect(function()
+                    if not live or dead or not alive or obj.Parent ~= holder then return end
+                    if entry then put(entry,nil) end
+                    original=obj.Name
+                    entry=signal(original)
+                    if entry then set(entry,obj.Value,true) end
+                end)
+                children[obj]=function()
+                    live=false
+                    c:Disconnect()
+                    rename:Disconnect()
+                    if entry then put(entry,nil) end
+                end
+                if entry then set(entry,obj.Value,not new) end
+            end
+            local added=holder.ChildAdded:Connect(function(obj) add(obj,true) end)
+            local removed=holder.ChildRemoved:Connect(function(obj)
+                if children[obj] then children[obj]() children[obj]=nil end
+            end)
+            for _,obj in ipairs(holder:GetChildren()) do add(obj,fresh) end
+            return function()
+                if dead then return end
+                dead=true
+                owners[holder]=nil
+                attr:Disconnect()
+                added:Disconnect()
+                removed:Disconnect()
+                for _,dispose in pairs(children) do dispose() end
+                for _,entry in pairs(entries) do put(entry,nil) end
+                for _,slot in pairs(tagged) do put(slot,nil) end
+            end
+        end
+
+
+        local char, unbindChar, charAdded, charRemoved
+        local function bindChar(nextChar)
+            if char == nextChar or not alive then return end
+            local wasBuilding = building
+            building=true
+            if unbindChar then unbindChar() unbindChar=nil end
+            char=nextChar
+            if char then unbindChar=attach(char,false,"PJ",0,false,true) end
+            building=wasBuilding
+            refresh()
+        end
+        local unbind=attach(subject,false,"Tú",0,false,true)
+        if full then
+            charAdded=subject.CharacterAdded:Connect(bindChar)
+            charRemoved=subject.CharacterRemoving:Connect(function(removedChar)
+                if removedChar == char then bindChar(nil) end
+            end)
+            bindChar(subject.Character)
+            local tags=game:GetService("CollectionService")
+            for _, name in ipairs(tagNames) do
+                local function statusFor(obj)
+                    local handler=owners[obj]
+                    if alive and handler then handler(name,obj:HasTag(name)) end
+                end
+                table.insert(tagConnections,tags:GetInstanceAddedSignal(name):Connect(statusFor))
+                table.insert(tagConnections,tags:GetInstanceRemovedSignal(name):Connect(statusFor))
+            end
+        end
+        building=false
+        refresh()
+        return function()
+            if not alive then return end
+            alive=false
+            if charAdded then charAdded:Disconnect() charRemoved:Disconnect() end
+            for _,c in ipairs(tagConnections) do c:Disconnect() end
+            if unbindChar then unbindChar() end
+            unbind()
+        end
+    end
+
+    -- Interfaz. Los controles que ya existían al encender se toman como referencia.
+    -- Los cambios de texto también se observan en ventanas ocultas.
+    local function watchGui()
+        local watching, dead = {}, false
+        local function forget(obj)
+            local list = watching[obj]
+            if list then
+                watching[obj] = nil
+                for _, c in ipairs(list) do c:Disconnect() end
+            end
+        end
+        local function watch(obj, added)
+            if dead or not active() or watching[obj] or obj:IsDescendantOf(ui) then return end
+            if not isButton(obj) and not obj:IsA("TextLabel") then return end
+            local list = {}
+            local function valid()
+                return not dead and active() and watching[obj] == list and obj:IsDescendantOf(root)
+            end
+            local allowed, playerList, canConfirm, notification = context(obj)
+            if isButton(obj) and allowed then
+                local function clicked()
+                    if valid() and looksLikeSend(obj) then leave("Has activado el botón de envío") end
+                end
+                table.insert(list, obj.Activated:Connect(clicked))
+                table.insert(list, obj.MouseButton1Click:Connect(clicked))
+            end
+            if (obj:IsA("TextButton") or obj:IsA("TextLabel")) and (playerList or canConfirm) then
+                local lastSent = sent[key(obj.Text)] == true
+                if added and obj:IsA("TextLabel") and canConfirm then
+                    local confirmed, addressed = outgoing(obj.Text)
+                    if confirmed and (addressed or notification) then leave("Aviso de solicitud enviada") end
+                end
+                table.insert(list, obj:GetPropertyChangedSignal("Text"):Connect(function()
+                    if not valid() then return end
+                    local now = sent[key(obj.Text)] == true
+                    local changed = now and not lastSent
+                    lastSent = now
+                    if changed and sendControl(obj) then
+                        leave("El botón ha pasado a enviado")
+                    elseif obj:IsA("TextLabel") and outgoing(obj.Text) and select(3, context(obj)) then
+                        leave("El juego muestra un aviso de envío")
+                    end
+                end))
+            end
+            if #list > 0 then watching[obj] = list end
+        end
+        local added = root.DescendantAdded:Connect(function(obj) watch(obj, true) end)
+        local removed = root.DescendantRemoving:Connect(forget)
+        for _, obj in ipairs(root:GetDescendants()) do watch(obj, false) end
+        return function()
+            dead = true
+            added:Disconnect()
+            removed:Disconnect()
+            for obj in pairs(watching) do forget(obj) end
+        end
+    end
+
+    -- «Solo estado» no necesita observar textos ni botones del juego.
+    local disposeGui, disposeData, systemListener
+    local function stopOutgoing()
+        if disposeGui then disposeGui() disposeGui = nil end
+        if systemListener then systemListener:Disconnect() systemListener = nil end
+    end
+    local function syncOutgoing()
+        if not active() or mode == 2 then stopOutgoing() return end
+        if disposeGui then return end
+        disposeGui = watchGui()
+        local ok, listener = pcall(function()
+            return game:GetService("TextChatService").MessageReceived:Connect(function(msg)
+                if not active() or msg.TextSource or not msg.TextChannel then return end
+                if msg.TextChannel.Name == "RBXSystem" and outgoing(msg.Text) then
+                    leave("Aviso de envío del sistema")
+                end
+            end)
+        end)
+        if ok then systemListener = listener end
+    end
+    local function pause()
+        stopOutgoing()
+        if disposeData then disposeData() disposeData = nil end
+        clearBrief()
+        phase, source, failed, seen = "unknown", "", false, false
+    end
+    local function start()
+        if not active() or disposeData then return end
+        disposeData = watchData(player, leave, onPhase, true)
+        syncOutgoing()
+    end
+
+    -- La simulación trabaja con una carpeta local aislada. No llama a react() ni a Kick().
+    local cleanSample
+    test.Activated:Connect(function()
+        if not mounted() or testing or leaving then return end
+        playClickSound()
+        testing = true
+        test.Text = "…"
+        paint()
+        local sample = Instance.new("Folder")
+        local state = Instance.new("StringValue")
+        state.Name, state.Value = "TradeState", "Pending"
+        state.Parent = sample
+        local hits, session = 0, "unknown"
+        local dispose = watchData(sample, function() hits = hits + 1 end, function(s) session = s end, false)
+        local cases = {
+            outgoing("Solicitud de intercambio enviada a @Prueba") == true,
+            not outgoing("Prueba te ha enviado una solicitud de intercambio"),
+            not newSignal("state", "Sent", "Cancelled"),
+            session == "waiting",
+            classify(sessionKind("InTrade", false), true) == "active",
+        }
+        cleanSample = function()
+            cleanSample = nil
+            dispose()
+            sample:Destroy()
+        end
+        state.Value = "Trading"
+        task.delay(0.4, function()
+            if not cleanSample then return end
+            cases[6] = session == "active" and hits == 0
+            cleanSample()
+            if not mounted() then return end
+            local passed = 0
+            for _, ok in ipairs(cases) do if ok then passed = passed + 1 end end
+            test.Text = passed .. "/6"
+            testResult = "Simulación local · No comprueba el juego"
+            test.TextColor3 = passed == 6 and COLORS.Success or red
+            paint()
+            task.delay(3, function()
+                if not mounted() then return end
+                testing, testResult = false, nil
+                test.Text, test.TextColor3 = "Prueba", COLORS.AccentBright
+                paint()
+            end)
+        end)
+    end)
+
+    local function shutdown()
+        if stopped then return end
+        stopped = true
+        pause()
+        if cleanSample then cleanSample() end
+    end
+    ui.Destroying:Connect(shutdown)
+    row.AncestryChanged:Connect(function()
+        if not mounted() then shutdown() end
+    end)
+
+    local toggle, showEnabled
+    toggle, showEnabled = createSwitch(row, enabled, function(nextState)
+        if not mounted() or leaving then showEnabled(enabled) return end
+        enabled = nextState
+        if enabled then start() else pause() end
+        paint()
+        save()
+    end)
+    toggle.Name = "Interruptor"
+    toggle.AnchorPoint = Vector2.new(1, 0.5)
+    toggle.Position = UDim2.new(1, -10, 0, 22)
+
+    local function selectChoice(btn, update)
+        btn.Activated:Connect(function()
+            if not mounted() or leaving then return end
+            playClickSound()
+            btn.BackgroundColor3 = COLORS.AccentDark
+            tween(btn, TweenInfo.new(0.21, Enum.EasingStyle.Quad), {BackgroundColor3 = COLORS.BgSecondary})
+            clearBrief()
+            failed = false
+            update()
+            syncOutgoing()
+            save()
+            checkCurrent()
+        end)
+    end
+    selectChoice(modeBtn, function() mode = mode % #modes + 1 end)
+    selectChoice(actionBtn, function() autoExit = not autoExit end)
+    paint()
+    if enabled then start() end
+end
+
+-- ============================================================
 -- CREAR GUI FUSIONADA (AUTO STEAL + EXPANSIÓN SUAVE + HELP BUTTONS)
 -- ============================================================
 local function createGUI()
@@ -15918,7 +16731,7 @@ local function createGUI()
     expandZone.Parent = mainContainer
 
     local expandLbl = Instance.new("TextLabel")
-    expandLbl.Size = UDim2.new(0, 140, 1, 0)
+    expandLbl.Size = UDim2.new(0, 88, 1, 0)
     expandLbl.Position = UDim2.new(0, 16, 0, 0)
     expandLbl.BackgroundTransparency = 1
     expandLbl.Text = "▾  OPCIONES"
@@ -16109,8 +16922,9 @@ local function createGUI()
         lbl.ZIndex = 36
         lbl.Parent = row
 
+        local sub
         if subText then
-            local sub = Instance.new("TextLabel")
+            sub = Instance.new("TextLabel")
             sub.Size = UDim2.new(0.65, 0, 0, 13)
             sub.Position = UDim2.new(0, 12, 0, 23)
             sub.BackgroundTransparency = 1
@@ -16123,7 +16937,7 @@ local function createGUI()
             sub.Parent = row
         end
 
-        return row, st
+        return row, st, sub
     end
 
     local function addKeybindBtn(parent, keyName, bindId)
@@ -16169,7 +16983,7 @@ local function createGUI()
     -- ========================================================
     local helpDock = Instance.new("Frame")
     helpDock.Name = "HelpButtonsDock"
-    helpDock.Size = UDim2.new(0, 92, 0, 120)
+    helpDock.Size = UDim2.new(0, 92, 0, 73)
     helpDock.Position = UDim2.new(1, 8, 0, 0)
     helpDock.BackgroundTransparency = 1
     helpDock.ClipsDescendants = false
@@ -16264,47 +17078,6 @@ local function createGUI()
     helpNineLbl.ZIndex = 25
     helpNineLbl.Parent = helpNineBtn
 
-    -- Help Button 3: Ejecuta Unp Dns cuando quieras
-    local helpUnpBtn = Instance.new("TextButton")
-    helpUnpBtn.Name = "HelpUnpBtn"
-    helpUnpBtn.Size = UDim2.new(1, 0, 0, 34)
-    helpUnpBtn.BackgroundColor3 = COLORS.Bg
-    helpUnpBtn.Text = ""
-    helpUnpBtn.AutoButtonColor = false
-    helpUnpBtn.Active = true
-    helpUnpBtn.Visible = Config.showHelpUnp
-    helpUnpBtn.LayoutOrder = 3
-    helpUnpBtn.ZIndex = 24
-    helpUnpBtn.Parent = helpDock
-    Instance.new("UICorner", helpUnpBtn).CornerRadius = UDim.new(0, 12)
-
-    local helpUnpStroke = Instance.new("UIStroke")
-    helpUnpStroke.Color = COLORS.AccentDark
-    helpUnpStroke.Thickness = 1.6
-    helpUnpStroke.Parent = helpUnpBtn
-
-    local helpUnpDot = Instance.new("Frame")
-    helpUnpDot.AnchorPoint = Vector2.new(0, 0.5)
-    helpUnpDot.Size = UDim2.new(0, 7, 0, 7)
-    helpUnpDot.Position = UDim2.new(0, 9, 0.5, 0)
-    helpUnpDot.BackgroundColor3 = COLORS.Accent
-    helpUnpDot.BorderSizePixel = 0
-    helpUnpDot.ZIndex = 25
-    helpUnpDot.Parent = helpUnpBtn
-    Instance.new("UICorner", helpUnpDot).CornerRadius = UDim.new(1, 0)
-
-    local helpUnpLbl = Instance.new("TextLabel")
-    helpUnpLbl.Size = UDim2.new(1, -22, 1, 0)
-    helpUnpLbl.Position = UDim2.new(0, 20, 0, 0)
-    helpUnpLbl.BackgroundTransparency = 1
-    helpUnpLbl.Text = "UNP DNS"
-    helpUnpLbl.TextColor3 = COLORS.TextMain
-    helpUnpLbl.Font = Enum.Font.GothamBlack
-    helpUnpLbl.TextSize = 10
-    helpUnpLbl.TextXAlignment = Enum.TextXAlignment.Left
-    helpUnpLbl.ZIndex = 25
-    helpUnpLbl.Parent = helpUnpBtn
-
     local function updateHelpComboVisual()
         local bothOn = Steal.AutoStealEnabled and antiBatEnabled
         tween(helpComboBtn, TweenInfo.new(0.2), {
@@ -16336,19 +17109,6 @@ local function createGUI()
         task.delay(0.45, function()
             if helpNineBtn and helpNineBtn.Parent then
                 tween(helpNineBtn, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.BgSecondary })
-            end
-        end)
-    end)
-
-    helpUnpBtn.Activated:Connect(function()
-        playClickSound()
-        tween(helpUnpBtn, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.On })
-        tween(helpUnpStroke, TweenInfo.new(0.15), { Color = COLORS.AccentBright })
-        tween(helpUnpDot, TweenInfo.new(0.15), { BackgroundColor3 = COLORS.Success })
-        executeUnpDns()
-        task.delay(0.45, function()
-            if helpUnpBtn and helpUnpBtn.Parent then
-                tween(helpUnpBtn, TweenInfo.new(0.25), { BackgroundColor3 = COLORS.BgSecondary })
             end
         end)
     end)
@@ -16458,21 +17218,6 @@ local function createGUI()
         })
     end
 
-    local unpRow, unpRowStroke = addOptionRow(combatPage, "Unp Dns", "Activa para cargar Unp Dns", 44)
-    local unpSwitch, setUnpVisual = createSwitch(unpRow, unpDnsActive, function(s)
-        setUnpDnsEnabled(s)
-    end)
-    unpSwitch.AnchorPoint = Vector2.new(1, 0.5)
-    unpSwitch.Position = UDim2.new(1, -10, 0.5, 0)
-
-    onUnpDnsChanged = function(state)
-        setUnpVisual(state)
-        tween(unpRowStroke, TweenInfo.new(0.2), {
-            Color = state and COLORS.AccentBright or COLORS.AccentDark,
-            Transparency = state and 0.05 or 0.25
-        })
-    end
-
     -- ========================================================
     -- PESTAÑA 2: MÚSICA (CARGA BAJO DEMANDA + SILENCIAR)
     -- ========================================================
@@ -16557,9 +17302,22 @@ local function createGUI()
     bSwitch.Position = UDim2.new(1, -10, 0.5, 0)
 
     -- ========================================================
-    -- PESTAÑA 4: AJUSTES (HELP BUTTONS + ESCALA + TECLA MENÚ)
+    -- PESTAÑA 4: AJUSTES (ANTI-LOGGER + HELP BUTTONS + ESCALA + TECLA MENÚ)
     -- ========================================================
     local settingsPage = tabPages[4]
+    -- Si faltan servicios locales, deja el resto de ajustes accesibles.
+    do
+        local ok, err = pcall(mountAntiLogger, gui, settingsPage, expandZone, addOptionRow)
+        if not ok then
+            local partial = settingsPage:FindFirstChild("AntiLogger")
+            if partial then partial:Destroy() end
+            local indicator = expandZone:FindFirstChild("EstadoAntiLogger")
+            if indicator then indicator:Destroy() end
+            local fallback = addOptionRow(settingsPage, "Anti-logger", "Monitor no disponible en esta sesión", 44)
+            fallback.LayoutOrder = -1
+            warn("[FLUX] Anti-logger: " .. tostring(err))
+        end
+    end
 
     local helpComboRow = addOptionRow(settingsPage, "Help Button: Combo", "Auto Steal + Anti-Bat a la derecha", 42)
     local helpComboSwitch = createSwitch(helpComboRow, Config.showHelpCombo, function(s)
@@ -16578,15 +17336,6 @@ local function createGUI()
     end)
     helpNineSwitch.AnchorPoint = Vector2.new(1, 0.5)
     helpNineSwitch.Position = UDim2.new(1, -10, 0.5, 0)
-
-    local helpUnpRow = addOptionRow(settingsPage, "Help Button: Unp Dns", "Mostrar/ocultar botón UNP DNS", 42)
-    local helpUnpSwitch = createSwitch(helpUnpRow, Config.showHelpUnp, function(s)
-        Config.showHelpUnp = s
-        helpUnpBtn.Visible = s
-        saveConfig()
-    end)
-    helpUnpSwitch.AnchorPoint = Vector2.new(1, 0.5)
-    helpUnpSwitch.Position = UDim2.new(1, -10, 0.5, 0)
 
     local scaleRow = addOptionRow(settingsPage, "Tamaño de la GUI", "Ajusta entre 50% y 100%", 42)
     local scaleBox = Instance.new("Frame")
