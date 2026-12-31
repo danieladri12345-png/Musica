@@ -17319,6 +17319,65 @@ local function createGUI()
         end
     end
 
+    -- Control del parche local. Cada sesión comienza con el interruptor apagado.
+    do
+        local first = game:GetService("ReplicatedFirst")
+        local row, edge, count = addOptionRow(settingsPage, "Control del parche", "OFF · Eliminados: 0", 44)
+        row.Name = "PatchControl"
+        local connections, removed, enabled = {}, 0, false
+
+        local function refresh()
+            count.Text = (enabled and "ON" or "OFF") .. " · Eliminados: " .. tostring(removed)
+            count.TextColor3 = enabled and COLORS.Success or COLORS.TextMuted
+            edge.Color = enabled and COLORS.AccentBright or COLORS.AccentDark
+        end
+
+        local function removeLocal(obj)
+            if not enabled or not gui.Parent or not obj.Parent then return end
+            if obj:IsA("LocalScript") then
+                pcall(function() obj.Enabled = false end)
+            end
+            if pcall(function() obj:Destroy() end) and not obj.Parent then
+                removed += 1
+                refresh()
+            end
+        end
+
+        local function checkFirst(obj)
+            if obj.Parent == first and obj.Name == "RAM" and obj:IsA("LocalScript") then
+                removeLocal(obj)
+            end
+        end
+        local function checkPart(obj)
+            if obj.Name == "Carpet" and obj:IsA("BasePart") and obj.Parent
+                and obj.Parent.Name == "Hacker" and obj:IsDescendantOf(ReplicatedStorage) then
+                removeLocal(obj)
+            end
+        end
+
+        local function stop()
+            enabled = false
+            for _, c in ipairs(connections) do c:Disconnect() end
+            table.clear(connections)
+        end
+        gui.Destroying:Connect(stop)
+        row.Destroying:Connect(stop)
+
+        local switch = createSwitch(row, false, function(on)
+            stop()
+            enabled = on
+            refresh()
+            if not on then return end
+            connections[1] = first.ChildAdded:Connect(checkFirst)
+            connections[2] = ReplicatedStorage.DescendantAdded:Connect(checkPart)
+            for _, obj in ipairs(first:GetChildren()) do checkFirst(obj) end
+            for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do checkPart(obj) end
+        end)
+        switch.Name = "PatchSwitch"
+        switch.AnchorPoint = Vector2.new(1, 0.5)
+        switch.Position = UDim2.new(1, -10, 0.5, 0)
+    end
+
     local helpComboRow = addOptionRow(settingsPage, "Help Button: Combo", "Auto Steal + Anti-Bat a la derecha", 42)
     local helpComboSwitch = createSwitch(helpComboRow, Config.showHelpCombo, function(s)
         Config.showHelpCombo = s
