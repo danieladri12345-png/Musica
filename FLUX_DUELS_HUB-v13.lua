@@ -30,8 +30,7 @@ local Config = {
     antiLogger = {enabled = true, mode = 1, autoExit = false},
     hubKeybind = "RightShift",
     antiBatKeybind = "B",
-    musicMuteKeybind = "M",
-    pos = nil
+    musicMuteKeybind = "M"
 }
 
 local function keyNameToEnum(name, fallback)
@@ -77,11 +76,6 @@ local function loadConfig()
                 end
                 if type(decoded.musicMuteKeybind) == "string" and keyNameToEnum(decoded.musicMuteKeybind, nil) then
                     Config.musicMuteKeybind = decoded.musicMuteKeybind
-                end
-                local function validCoord(n) return type(n) == "number" and math.abs(n) < 100000 end
-                if type(decoded.pos) == "table" and validCoord(decoded.pos.xs) and validCoord(decoded.pos.xo)
-                    and validCoord(decoded.pos.ys) and validCoord(decoded.pos.yo) then
-                    Config.pos = decoded.pos
                 end
             end
         end
@@ -16427,10 +16421,9 @@ local function createGUI()
     local listeningFor = nil
     local refreshKeybindButtons = nil
 
-    local targetPos = Config.pos
-        and UDim2.new(Config.pos.xs, Config.pos.xo, Config.pos.ys, Config.pos.yo)
-        or UDim2.new(0.5, 0, 0.08, 0)
-
+    -- Siempre arriba a la izquierda, debajo de los controles de Roblox.
+    -- La posición que se elija al arrastrar solo dura esta ejecución.
+    local homePosition = UDim2.new(0, 12, 0, 52)
     local COLLAPSED_H = 88
     local EXPANDED_H = math.min(342, math.max(260, math.floor(viewport.Y * 0.70)))
     local isExpanded = false
@@ -16438,9 +16431,9 @@ local function createGUI()
     -- Contenedor raíz (sin recortar, agrupa el panel fusionado y los Help Buttons a la derecha)
     local rootContainer = Instance.new("Frame")
     rootContainer.Name = "FluxRoot"
-    rootContainer.AnchorPoint = Vector2.new(0.5, 0)
+    rootContainer.AnchorPoint = Vector2.new(0, 0)
     rootContainer.Size = UDim2.new(0, 386, 0, COLLAPSED_H)
-    rootContainer.Position = UDim2.new(targetPos.X.Scale, targetPos.X.Offset, -0.18, 0)
+    rootContainer.Position = homePosition
     rootContainer.BackgroundTransparency = 1
     rootContainer.ClipsDescendants = false
     rootContainer.Visible = false
@@ -16992,51 +16985,31 @@ local function createGUI()
     helpDock.ZIndex = 22
     helpDock.Parent = rootContainer
 
-    -- Posición relativa al área visible. Reserva el espacio del panel y los accesos laterales.
-    local dragging, dragStart, startPos = false, nil, nil
+    -- El tamaño se adapta a la pantalla sin limitar el desplazamiento del panel.
+    local dragInput, dragStart, startPos
     local function screenSize()
         local size = gui.AbsoluteSize
         if size and size.X > 0 and size.Y > 0 then return size end
         return (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or viewport
     end
 
-    local function placePanel(pos, center)
+    local function fitPanel()
+        if not gui.Parent then return end
         local size = screenSize()
-        local w, h = size.X, size.Y
         local side = (Config.showHelpCombo or Config.showHelpNine) and 100 or 0
-        local top = math.min(44, h * 0.12)
-        local scale = math.min(currentGuiScale, math.max(1, w - 24) / (386 + side),
-            math.max(1, h - top - 10) / EXPANDED_H)
-        rootScale.Scale = scale
-        local left, right = 12 + 193 * scale, w - 12 - (193 + side) * scale
-        local bottom = h - 10 - (isExpanded and EXPANDED_H or COLLAPSED_H) * scale
-        local x, y = pos.X.Scale * w + pos.X.Offset, pos.Y.Scale * h + pos.Y.Offset
-        if center or (not dragging and (x < left - 1 or x > right + 1 or y < 0 or y + COLLAPSED_H * scale > h)) then
-            x, y = (left + right) / 2, math.max(top, h * 0.08)
-        end
-        x = math.clamp(x, left, math.max(left, right))
-        y = math.clamp(y, top, math.max(top, bottom))
-        rootContainer.Position = UDim2.new(x / w, 0, y / h, 0)
+        rootScale.Scale = math.min(currentGuiScale,
+            math.max(1, size.X - 2 * homePosition.X.Offset) / (386 + side),
+            math.max(1, size.Y - homePosition.Y.Offset - 10) / EXPANDED_H)
     end
 
-    local function savePanel()
-        local p = rootContainer.Position
-        Config.pos = {xs = p.X.Scale, xo = 0, ys = p.Y.Scale, yo = 0}
-        saveConfig()
-    end
     local function recoverPanel()
         if not gui.Parent then return end
-        dragging = false
+        dragInput = nil
+        fitPanel()
+        rootContainer.Position = homePosition
         gui.Enabled = true
         rootContainer.Visible = true
         mainContainer.Visible = true
-        placePanel(targetPos, true)
-        savePanel()
-    end
-    local function fitPanel()
-        if not gui.Parent then return end
-        dragging = false
-        placePanel(rootContainer.Position, false)
     end
     gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitPanel)
     local taps, lastTap = 0, 0
@@ -17054,7 +17027,6 @@ local function createGUI()
         lastTap = now
         if taps == 3 then taps = 0 recoverPanel() end
     end)
-    gui.Destroying:Connect(function() recoveryInput:Disconnect() end)
 
     local helpLayout = Instance.new("UIListLayout")
     helpLayout.FillDirection = Enum.FillDirection.Vertical
@@ -17533,7 +17505,6 @@ local function createGUI()
     local function setExpanded(state, silent)
         if isExpanded == state then return end
         isExpanded = state
-        fitPanel()
 
         if not silent then
             if isExpanded then playOpenSound() else playCloseSound() end
@@ -17580,6 +17551,7 @@ local function createGUI()
     lockBtn.Activated:Connect(function()
         playClickSound()
         isLocked = not isLocked
+        dragInput = nil
         Config.isLocked = isLocked
         saveConfig()
         lockBtn.Text = isLocked and "🔒" or "🔓"
@@ -17588,26 +17560,37 @@ local function createGUI()
     end)
 
     topBar.InputBegan:Connect(function(input)
-        if isLocked then return end
+        if isLocked or dragInput then return end
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
+            dragInput = input
             dragStart = input.Position
             startPos = rootContainer.Position
         end
     end)
 
-    UIS.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            placePanel(UDim2.new(startPos.X.Scale, delta.X, startPos.Y.Scale, delta.Y), false)
+    local dragMove = UIS.InputChanged:Connect(function(input)
+        if not dragInput or not gui.Parent then return end
+        if dragInput.UserInputType == Enum.UserInputType.Touch then
+            if input ~= dragInput then return end
+        elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
+            return
+        end
+        local delta = input.Position - dragStart
+        rootContainer.Position = UDim2.new(0, startPos.X.Offset + delta.X, 0, startPos.Y.Offset + delta.Y)
+    end)
+
+    local dragEnd = UIS.InputEnded:Connect(function(input)
+        if input == dragInput or (dragInput and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1) then
+            dragInput = nil
         end
     end)
 
-    UIS.InputEnded:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-            dragging = false
-            savePanel()
-        end
+    gui.Destroying:Connect(function()
+        dragInput = nil
+        dragMove:Disconnect()
+        dragEnd:Disconnect()
+        recoveryInput:Disconnect()
     end)
 
     -- Selector V1 / V2 / V3
@@ -17798,9 +17781,7 @@ local function createGUI()
     local function revealPanel()
         if shown or not gui.Parent then return end
         shown = true
-        placePanel(Config.pos and UDim2.new(Config.pos.xs, Config.pos.xo, Config.pos.ys, Config.pos.yo) or targetPos, false)
-        rootContainer.Visible = true
-        if Config.pos then savePanel() end
+        recoverPanel()
     end
     task.delay(6, function()
         if not gui.Parent then return end
