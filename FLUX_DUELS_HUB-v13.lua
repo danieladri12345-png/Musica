@@ -78,7 +78,9 @@ local function loadConfig()
                 if type(decoded.musicMuteKeybind) == "string" and keyNameToEnum(decoded.musicMuteKeybind, nil) then
                     Config.musicMuteKeybind = decoded.musicMuteKeybind
                 end
-                if type(decoded.pos) == "table" and decoded.pos.xs and decoded.pos.xo and decoded.pos.ys and decoded.pos.yo then
+                local function validCoord(n) return type(n) == "number" and math.abs(n) < 100000 end
+                if type(decoded.pos) == "table" and validCoord(decoded.pos.xs) and validCoord(decoded.pos.xo)
+                    and validCoord(decoded.pos.ys) and validCoord(decoded.pos.yo) then
                     Config.pos = decoded.pos
                 end
             end
@@ -16990,6 +16992,70 @@ local function createGUI()
     helpDock.ZIndex = 22
     helpDock.Parent = rootContainer
 
+    -- Posición relativa al área visible. Reserva el espacio del panel y los accesos laterales.
+    local dragging, dragStart, startPos = false, nil, nil
+    local function screenSize()
+        local size = gui.AbsoluteSize
+        if size and size.X > 0 and size.Y > 0 then return size end
+        return (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or viewport
+    end
+
+    local function placePanel(pos, center)
+        local size = screenSize()
+        local w, h = size.X, size.Y
+        local side = (Config.showHelpCombo or Config.showHelpNine) and 100 or 0
+        local top = math.min(44, h * 0.12)
+        local scale = math.min(currentGuiScale, math.max(1, w - 24) / (386 + side),
+            math.max(1, h - top - 10) / EXPANDED_H)
+        rootScale.Scale = scale
+        local left, right = 12 + 193 * scale, w - 12 - (193 + side) * scale
+        local bottom = h - 10 - (isExpanded and EXPANDED_H or COLLAPSED_H) * scale
+        local x, y = pos.X.Scale * w + pos.X.Offset, pos.Y.Scale * h + pos.Y.Offset
+        if center or (not dragging and (x < left - 1 or x > right + 1 or y < 0 or y + COLLAPSED_H * scale > h)) then
+            x, y = (left + right) / 2, math.max(top, h * 0.08)
+        end
+        x = math.clamp(x, left, math.max(left, right))
+        y = math.clamp(y, top, math.max(top, bottom))
+        rootContainer.Position = UDim2.new(x / w, 0, y / h, 0)
+    end
+
+    local function savePanel()
+        local p = rootContainer.Position
+        Config.pos = {xs = p.X.Scale, xo = 0, ys = p.Y.Scale, yo = 0}
+        saveConfig()
+    end
+    local function recoverPanel()
+        if not gui.Parent then return end
+        dragging = false
+        gui.Enabled = true
+        rootContainer.Visible = true
+        mainContainer.Visible = true
+        placePanel(targetPos, true)
+        savePanel()
+    end
+    local function fitPanel()
+        if not gui.Parent then return end
+        dragging = false
+        placePanel(rootContainer.Position, false)
+    end
+    gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitPanel)
+    local taps, lastTap = 0, 0
+    local recoveryInput = UIS.InputBegan:Connect(function(input)
+        if not gui.Parent then return end
+        if input.KeyCode == Enum.KeyCode.F8 then recoverPanel() return end
+        if input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local size = screenSize()
+        if input.Position.Y > size.Y * 0.33 or math.abs(input.Position.X / size.X - 0.5) > 0.2 then
+            taps = 0
+            return
+        end
+        local now = os.clock()
+        taps = now - lastTap < 0.45 and taps + 1 or 1
+        lastTap = now
+        if taps == 3 then taps = 0 recoverPanel() end
+    end)
+    gui.Destroying:Connect(function() recoveryInput:Disconnect() end)
+
     local helpLayout = Instance.new("UIListLayout")
     helpLayout.FillDirection = Enum.FillDirection.Vertical
     helpLayout.Padding = UDim.new(0, 5)
@@ -17382,6 +17448,7 @@ local function createGUI()
     local helpComboSwitch = createSwitch(helpComboRow, Config.showHelpCombo, function(s)
         Config.showHelpCombo = s
         helpComboBtn.Visible = s
+        fitPanel()
         saveConfig()
     end)
     helpComboSwitch.AnchorPoint = Vector2.new(1, 0.5)
@@ -17391,6 +17458,7 @@ local function createGUI()
     local helpNineSwitch = createSwitch(helpNineRow, Config.showHelpNine, function(s)
         Config.showHelpNine = s
         helpNineBtn.Visible = s
+        fitPanel()
         saveConfig()
     end)
     helpNineSwitch.AnchorPoint = Vector2.new(1, 0.5)
@@ -17449,7 +17517,7 @@ local function createGUI()
     local function setGuiScale(newScale, shouldSave)
         currentGuiScale = math.clamp(math.floor(newScale * 20 + 0.5) / 20, 0.5, 1.0)
         scaleValLbl.Text = string.format("%d%%", math.floor(currentGuiScale * 100 + 0.5))
-        tween(rootScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = currentGuiScale })
+        fitPanel()
         if shouldSave then Config.guiScale = currentGuiScale; saveConfig() end
     end
 
@@ -17465,6 +17533,7 @@ local function createGUI()
     local function setExpanded(state, silent)
         if isExpanded == state then return end
         isExpanded = state
+        fitPanel()
 
         if not silent then
             if isExpanded then playOpenSound() else playCloseSound() end
@@ -17507,7 +17576,6 @@ local function createGUI()
     -- ========================================================
     -- ARRASTRE SUAVE DEL PANEL COMPLETO (SOLO CON CANDADO ABIERTO)
     -- ========================================================
-    local dragging, dragStart, startPos = false, nil, nil
 
     lockBtn.Activated:Connect(function()
         playClickSound()
@@ -17531,18 +17599,14 @@ local function createGUI()
     UIS.InputChanged:Connect(function(input)
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
-            tween(rootContainer, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-            })
+            placePanel(UDim2.new(startPos.X.Scale, delta.X, startPos.Y.Scale, delta.Y), false)
         end
     end)
 
     UIS.InputEnded:Connect(function(input)
         if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
             dragging = false
-            local p = rootContainer.Position
-            Config.pos = { xs = p.X.Scale, xo = p.X.Offset, ys = p.Y.Scale, yo = p.Y.Offset }
-            saveConfig()
+            savePanel()
         end
     end)
 
@@ -17730,12 +17794,21 @@ local function createGUI()
     refreshKeybindButtons()
 
     -- Intro de 4s y entrada dinámica de la barra fusionada
-    playIntro(gui, function()
+    local shown = false
+    local function revealPanel()
+        if shown or not gui.Parent then return end
+        shown = true
+        placePanel(Config.pos and UDim2.new(Config.pos.xs, Config.pos.xo, Config.pos.ys, Config.pos.yo) or targetPos, false)
         rootContainer.Visible = true
-        rootScale.Scale = currentGuiScale * 0.7
-        tween(rootContainer, TweenInfo.new(0.65, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Position = targetPos })
-        tween(rootScale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = currentGuiScale })
+        if Config.pos then savePanel() end
+    end
+    task.delay(6, function()
+        if not gui.Parent then return end
+        local overlay = gui:FindFirstChild("FluxIntroOverlay")
+        if overlay then overlay:Destroy() end
+        revealPanel()
     end)
+    if not pcall(playIntro, gui, revealPanel) then revealPanel() end
 end
 
 -- ============================================================
